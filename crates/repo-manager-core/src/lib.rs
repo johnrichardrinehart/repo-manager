@@ -2560,6 +2560,38 @@ fn is_explicit_git_url(input: &str) -> bool {
     input.contains("://") || parse_scp_like(input).is_some()
 }
 
+/// Resolve a repository reference the way Git does. Anything Git treats as a
+/// remote URL, including `url.<base>.insteadOf` aliases, goes to Git exactly as
+/// given; its locator comes from the URL Git expands it to. Only a bare
+/// `<authority>/<remote-path>` locator gets repo-manager's default remote URL.
+fn resolve_remote_reference(input: &str) -> Result<(Locator, String)> {
+    let input = input.trim();
+    let expanded = git_expanded_url(Path::new("/"), input)?;
+    if expanded != input || is_explicit_git_url(input) {
+        return Ok((Locator::parse(&expanded)?, input.to_string()));
+    }
+    let locator = Locator::parse(input)?;
+    let url = remote_url_for_locator(None, &locator);
+    Ok((locator, url))
+}
+
+/// The URL Git uses for `url` from `cwd`, after its `insteadOf` rewrites.
+/// Git prints it without contacting the remote.
+fn git_expanded_url(cwd: &Path, url: &str) -> Result<String> {
+    let output = git_command(cwd)
+        .args(["ls-remote", "--get-url", url])
+        .output()
+        .with_context(|| format!("asking Git for the URL of {url}"))?;
+    if !output.status.success() {
+        bail!(
+            "git ls-remote --get-url {url} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let expanded = String::from_utf8(output.stdout).context("Git URL is not UTF-8")?;
+    Ok(expanded.trim().to_string())
+}
+
 fn parse_scp_like(input: &str) -> Option<(&str, &str)> {
     if input.contains("://") {
         return None;
@@ -4532,8 +4564,7 @@ fn clone_repo(config: &Config, db: &Store, output: &Output, url: &str) -> Result
 
 fn clone_repo_inner(config: &Config, db: &Store, url: &str) -> Result<CloneResult> {
     warn_pending_related(db)?;
-    let locator = Locator::parse(url)?;
-    let remote_url = remote_url_for_locator(Some(url), &locator);
+    let (locator, remote_url) = resolve_remote_reference(url)?;
     let url = remote_url.as_str();
     let path = locator_path(&config.clone_root, &locator);
     fs::create_dir_all(path.parent().context("clone path has no parent")?)?;
@@ -4614,7 +4645,7 @@ fn clone_repo_inner(config: &Config, db: &Store, url: &str) -> Result<CloneResul
 }
 
 fn create_repo(config: &Config, db: &Store, output: &Output, args: CreateArgs) -> Result<()> {
-    let locator = Locator::parse(&args.url)?;
+    let (locator, remote_url) = resolve_remote_reference(&args.url)?;
     let path = locator_path(&config.clone_root, &locator);
     if path.exists() {
         bail!("target path already exists: {}", path.display());
@@ -4627,7 +4658,7 @@ fn create_repo(config: &Config, db: &Store, output: &Output, args: CreateArgs) -
         let clone = clone_repo_inner(config, db, &args.url)?;
         (Some(forge.backend), Some(visibility), clone)
     } else {
-        let clone = create_local_repo_inner(config, db, &locator, &path, &args.url)?;
+        let clone = create_local_repo_inner(config, db, &locator, &path, &remote_url)?;
         (None, None, clone)
     };
     output_create(
@@ -4663,7 +4694,7 @@ fn create_local_repo_inner(
     fs::create_dir_all(path.parent().context("create path has no parent")?)?;
     fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     run_git_in(path, ["init", "--bare"])?;
-    let remote_url = remote_url_for_locator(Some(url), locator);
+    let remote_url = url.to_string();
     run_git_in(path, ["remote", "add", "origin", remote_url.as_str()])?;
     let branch = git_output(
         path,
@@ -5773,7 +5804,8 @@ fn fork_repo(
     canonical_url: &str,
 ) -> Result<()> {
     warn_pending_related(db)?;
-    let fork_locator = Locator::parse(fork_url)?;
+    let (fork_locator, fork_remote_url) = resolve_remote_reference(fork_url)?;
+    let fork_url = fork_remote_url.as_str();
     let parent = ensure_type_change_parent(config, db, canonical_url)?;
     if parent.parent.current == fork_locator {
         bail!("repository cannot be its own parent repository");
@@ -6117,10 +6149,51 @@ fn repo_context(config: &Config, db: &Store, dir: Option<&Path>) -> Result<RepoC
             path: dir,
         }));
     }
+    if !path_is_under(&dir, &config.clone_root)
+        && let Some(clone_path) = clone_path_for_worktree(config, &dir)?
+    {
+        return repo_context(config, db, Some(&clone_path));
+    }
     bail!(
-        "could not resolve repo context for {}; pass --dir pointing at a managed repo or repo-manager view",
+        "could not resolve repo context for {}; pass --dir pointing at a managed repo, repo-manager view, or one of their worktrees",
         dir.display()
     )
+}
+
+/// The clone-root entry a development worktree belongs to. A worktree at
+/// `<dev-worktree-root>/<locator>/<name>` belongs to `<clone-root>/<locator>`,
+/// which is a fork or mirror view rather than the canonical repository whose
+/// Git directory the worktree shares. Any other worktree belongs to the
+/// clone-root repository that holds its Git directory.
+fn clone_path_for_worktree(config: &Config, dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(toplevel) = git_output_optional(
+        dir,
+        ["rev-parse", "--show-toplevel"],
+        "finding worktree root",
+    )?
+    else {
+        return Ok(None);
+    };
+    let toplevel = comparable_path(Path::new(toplevel.trim()));
+    if let Ok(relative) = toplevel.strip_prefix(comparable_path(&config.dev_worktree_root))
+        && let Some(locator_dir) = relative.parent()
+        && !locator_dir.as_os_str().is_empty()
+    {
+        let clone_path = config.clone_root.join(locator_dir);
+        if clone_path.exists() {
+            return Ok(Some(clone_path));
+        }
+    }
+    let Some(common_dir) = git_output_optional(
+        dir,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        "finding worktree Git directory",
+    )?
+    else {
+        return Ok(None);
+    };
+    let common_dir = PathBuf::from(common_dir.trim());
+    Ok(path_is_under(&common_dir, &config.clone_root).then_some(common_dir))
 }
 
 fn refs_gc(
@@ -6951,13 +7024,8 @@ fn ensure_type_change_parent(
         return resolve_relationship_parent_storage(db, repo);
     }
 
-    let locator = Locator::parse(parent_ref)?;
+    let (locator, url) = resolve_remote_reference(parent_ref)?;
     let path = locator_path(&config.clone_root, &locator);
-    let url = if is_explicit_git_url(parent_ref) {
-        parent_ref.to_string()
-    } else {
-        remote_url_for_locator(None, &locator)
-    };
     ensure_canonical_bare_repo(&config.identities, &locator, &path, &url)?;
     let repo_id = db.upsert_repo(&locator, &path, None)?;
     let parent = ManagedRepoRecord {
@@ -8313,6 +8381,18 @@ fn add_worktree(
         anyhow!("worktree name is required unless cwd or --dir selects a repository")
     })?;
     let locator = Locator::parse(&canonical_url)?;
+    if let Some(view) = read_repo_view_metadata(&locator_path(&config.clone_root, &locator))? {
+        let plan = create_repo_view_worktree(
+            config,
+            &view,
+            name,
+            args.start_point.as_deref(),
+            args.branch.as_deref(),
+            args.force,
+            args.reset,
+        )?;
+        return output_worktree(output, &plan, None);
+    }
     let plan = plan_worktree_add(
         &config.clone_root,
         &config.dev_worktree_root,
@@ -11414,6 +11494,7 @@ fn repo_locator_from_origin(path: &Path) -> Result<Option<Locator>> {
     let Some(origin) = git_origin_url(path)? else {
         return Ok(None);
     };
+    let origin = git_expanded_url(path, &origin)?;
     match Locator::parse(&origin) {
         Ok(locator) => Ok(Some(locator)),
         Err(error) => {
@@ -14675,6 +14756,100 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn remote_references_go_to_git_as_given_except_bare_locators() {
+        let (locator, url) = resolve_remote_reference("git.example.test/owner/name").unwrap();
+        assert_eq!(
+            locator,
+            Locator::parse("git.example.test/owner/name").unwrap()
+        );
+        assert_eq!(url, "git@git.example.test:owner/name");
+
+        for input in [
+            "git@git.example.test:owner/name",
+            "ssh://git@git.example.test/owner/name.git",
+            "https://git.example.test/owner/name.git",
+        ] {
+            let (locator, url) = resolve_remote_reference(input).unwrap();
+            assert_eq!(locator, Locator::parse(input).unwrap());
+            assert_eq!(url, input);
+        }
+    }
+
+    #[test]
+    fn worktree_context_resolves_to_the_clone_root_entry_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = Store::open(&config.state).unwrap();
+        let canonical_seed = dir.path().join("canonical-seed");
+        let fork_seed = dir.path().join("fork-seed");
+        fs::create_dir_all(&canonical_seed).unwrap();
+        run_git_in(&canonical_seed, ["init"]).unwrap();
+        run_git_in(&canonical_seed, ["checkout", "-b", "main"]).unwrap();
+        fs::write(canonical_seed.join("README.md"), "canonical\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        )
+        .unwrap();
+        clone_local_repo(&canonical_seed, &fork_seed);
+        let canonical_url = file_url_for_path(&canonical_seed);
+        let fork_url = file_url_for_path(&fork_seed);
+        let canonical_locator = Locator::parse(&canonical_url).unwrap();
+        let fork_locator = Locator::parse(&fork_url).unwrap();
+        clone_repo(&config, &store, &Output { json: true }, &canonical_url).unwrap();
+        fork_repo(
+            &config,
+            &store,
+            &Output { json: true },
+            &fork_url,
+            &canonical_url,
+        )
+        .unwrap();
+        let fork_path = locator_path(&config.clone_root, &fork_locator);
+        let view = read_repo_view_metadata(&fork_path).unwrap().unwrap();
+        let fork_worktree =
+            create_repo_view_worktree(&config, &view, "dev", None, None, false, false)
+                .unwrap()
+                .worktree_path;
+        let nested = fork_worktree.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        match repo_context(&config, &store, Some(&nested)).unwrap() {
+            RepoContext::View(view) => assert_eq!(view.locator, fork_locator),
+            RepoContext::Managed(repo) => {
+                panic!("fork worktree resolved to {}", repo.current.key())
+            }
+        }
+
+        let canonical_path = locator_path(&config.clone_root, &canonical_locator);
+        let outside = dir.path().join("outside-worktree");
+        run_git_in(
+            &canonical_path,
+            [
+                "worktree",
+                "add",
+                "--detach",
+                outside.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        match repo_context(&config, &store, Some(&outside)).unwrap() {
+            RepoContext::Managed(repo) => assert_eq!(repo.current, canonical_locator),
+            RepoContext::View(view) => panic!("worktree resolved to view {}", view.locator.key()),
+        }
     }
 
     #[test]

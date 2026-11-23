@@ -78,9 +78,12 @@ path.
 
 When constructing a remote URL from a locator such as `github.com/me/project`,
 repo-manager uses `git@github.com:me/project`: SSH, with no added `.git` suffix.
-This policy is the same for every forge. Explicit URLs retain their transport,
-username, port, and `.git` suffix if supplied; use an explicit HTTPS URL when
-HTTPS is desired.
+This policy is the same for every forge. Any other repository reference that
+`repo clone`, `repo create`, or `repo fork` (fork or `--canonical`) receives
+goes to Git exactly as typed, so everything Git accepts works, including
+`url.<base>.insteadOf` aliases; the locator comes from the URL Git expands it
+to (`git ls-remote --get-url`). Use an explicit HTTPS URL when HTTPS is
+desired.
 
 `repo create --no-auto-create-remote` initializes a local repository with `origin`
 and tracking configuration for its initial branch. Once the remote exists and
@@ -117,6 +120,15 @@ and `git worktree prune` remain authoritative. After removing worktrees,
 preserving each authority directory. It leaves active worktrees intact and
 exits nonzero with a list of stale subtrees that contain any file, hidden
 entry, or symlink.
+
+Inside a development worktree, or with `--dir` pointing into one, `repo
+worktree add NAME` adds a sibling worktree of the clone-root entry the worktree
+belongs to: `<dev-worktree-root>/<locator>/<name>` belongs to
+`<clone-root>/<locator>`, so a fork's worktree yields another worktree of the
+fork view, not of its canonical repository. A worktree outside the
+dev-worktree root belongs to the clone-root repository holding its Git
+directory. `repo worktree add <locator> NAME` also accepts a fork or mirror
+view's locator.
 
 `repo check` fails on any managed clone-root repository that is neither bare
 nor a view, and on fork or mirror checkouts from before views existed;
