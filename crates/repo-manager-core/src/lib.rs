@@ -949,6 +949,7 @@ struct Config {
     create_default_visibility: RepoVisibility,
     forges: HashMap<String, ForgeConfig>,
     identities: IdentityMap,
+    background_fetch_minimum_interval_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2150,6 +2151,8 @@ impl Config {
         let create_default_visibility = file_config.create_default_visibility.unwrap_or_default();
         let forges = file_config.forges.unwrap_or_default();
         let identities = normalize_identities(file_config.identities.unwrap_or_default())?;
+        let background_fetch_minimum_interval_seconds =
+            file_config.background_fetch_minimum_interval_seconds;
         Ok(Self {
             config_path,
             state,
@@ -2165,6 +2168,7 @@ impl Config {
             create_default_visibility,
             forges,
             identities,
+            background_fetch_minimum_interval_seconds,
         })
     }
 }
@@ -4577,7 +4581,18 @@ fn clone_repo_inner(config: &Config, db: &Store, url: &str) -> Result<CloneResul
     keep_only_default_branch(&path)?;
     ensure_origin_tracking_refs(&path)?;
     apply_repo_identity(&config.identities, &locator, &path)?;
-    db.upsert_repo(&locator, &path, None)?;
+    let repo_id = db.upsert_repo(&locator, &path, None)?;
+    // The clone is the repository's first fetch: record it so the repository
+    // is fully managed now rather than after the daemon's next pass.
+    if let Some(minimum_interval_seconds) = config.background_fetch_minimum_interval_seconds {
+        db.record_background_fetch(
+            repo_id,
+            epoch_seconds()?,
+            minimum_interval_seconds,
+            true,
+            None,
+        )?;
+    }
     let worktree_path = init_default_branch_worktree(config, &locator, &path, url)?;
     send_rpc_event_best_effort(
         &config.rpc_url,
@@ -14530,6 +14545,55 @@ mod tests {
     }
 
     #[test]
+    fn clone_repo_records_first_background_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.background_fetch_minimum_interval_seconds = Some(60);
+        let store = Store::open(&config.state).unwrap();
+        let seed = dir.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        run_git_in(&seed, ["init"]).unwrap();
+        run_git_in(&seed, ["checkout", "-b", "main"]).unwrap();
+        run_git_in(
+            &seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )
+        .unwrap();
+        let url = file_url_for_path(&seed);
+        let locator = Locator::parse(&url).unwrap();
+
+        clone_repo(&config, &store, &Output { json: true }, &url).unwrap();
+
+        let now = epoch_seconds().unwrap();
+        let candidates = store.background_fetch_candidates(now, 60).unwrap();
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.locator != locator),
+            "a fresh clone must not wait for the daemon's first fetch"
+        );
+        let (last_fetch_at, status): (Option<i64>, String) = store
+            .conn
+            .query_row(
+                "SELECT last_fetch_at, last_status FROM background_fetch",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(last_fetch_at.is_some_and(|at| now - at < 60));
+        assert_eq!(status, "changed");
+    }
+
+    #[test]
     fn fork_repo_honors_bare_clone_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
@@ -15295,6 +15359,7 @@ mod tests {
             create_default_visibility: RepoVisibility::Private,
             forges: HashMap::new(),
             identities: BTreeMap::new(),
+            background_fetch_minimum_interval_seconds: None,
         };
 
         let report = reconcile_repos(&config, &store).unwrap();
@@ -15353,6 +15418,7 @@ mod tests {
             create_default_visibility: RepoVisibility::Private,
             forges: HashMap::new(),
             identities: BTreeMap::new(),
+            background_fetch_minimum_interval_seconds: None,
         };
 
         let report = reconcile_repos(&config, &store).unwrap();
@@ -16496,6 +16562,7 @@ mod tests {
             create_default_visibility: RepoVisibility::Private,
             forges: HashMap::new(),
             identities: BTreeMap::new(),
+            background_fetch_minimum_interval_seconds: None,
         };
         let explicit_file = dir.path().join("custom/repo-config.json");
 
@@ -17803,6 +17870,7 @@ mod tests {
             create_default_visibility: RepoVisibility::Private,
             forges: HashMap::new(),
             identities: BTreeMap::new(),
+            background_fetch_minimum_interval_seconds: None,
         }
     }
 
