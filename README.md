@@ -146,9 +146,23 @@ repair requires a distinct dependent path and will not replace its canonical
 repository with a namespace view.
 
 Existing fork and mirror views may use either `refs/repo-manager/` or
-`refs/namespaces/repo-manager/` references in their canonical repository.
-Repo-manager reads both view metadata versions and uses each view's recorded
-reference prefix; it does not rewrite existing references during `repo check`.
+`refs/namespaces/` references in their canonical repository. New views store
+their refs under `refs/namespaces/repo-manager-<kind>-<locator>/refs/`, and
+when Git supports per-worktree `core.namespace` (local namespace views), fork
+worktrees configure `core.namespace` with normal `refs/heads/<branch>` HEADs,
+`origin` tracking canonical, and `remote.pushDefault = fork` so plain `git pull`
+and `git push` work natively without branch collisions.
+
+Fork views support two configuration knobs (both `true` by default, globally in
+`config.json` and per-fork via `repo repos set-fork-policy` or `repo fork`):
+
+- `keep-default-branch-updated`: during `repod` background sync and `repo fetch`,
+  fast-forwards the fork's local default branch (and any clean worktree checked
+  out on it) to match the canonical repository's default branch without touching
+  remote forges or diverged fork commits.
+- `keep-default-branches-aligned`: tracks changes to the canonical repository's
+  default branch name and aligns the fork view's `default_branch` (and any clean
+  worktree checked out on the old default branch) to match.
 
 Temporary refs use the `refs/tmp/` namespace. Run `repo refs gc --dry-run` to
 review old temporary refs. Run `repo refs gc` to remove refs older than the

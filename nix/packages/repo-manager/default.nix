@@ -44,7 +44,7 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     wrapProgram "$out/bin/repo" \
-      --prefix PATH : ${
+      --suffix PATH : ${
         lib.makeBinPath [
           curl
           git

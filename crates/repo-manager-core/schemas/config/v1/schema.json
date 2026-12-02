@@ -68,6 +68,18 @@
       "type": ["integer", "null"],
       "minimum": 0
     },
+    "keep_default_branch_updated": {
+      "type": ["boolean", "null"]
+    },
+    "keep-default-branch-updated": {
+      "type": ["boolean", "null"]
+    },
+    "keep_default_branches_aligned": {
+      "type": ["boolean", "null"]
+    },
+    "keep-default-branches-aligned": {
+      "type": ["boolean", "null"]
+    },
     "create_default_visibility": {
       "enum": ["private", "public", null]
     },

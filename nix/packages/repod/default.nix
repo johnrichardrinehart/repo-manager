@@ -40,7 +40,7 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     wrapProgram "$out/bin/repod" \
-      --prefix PATH : ${
+      --suffix PATH : ${
         lib.makeBinPath [
           git
           libnotify

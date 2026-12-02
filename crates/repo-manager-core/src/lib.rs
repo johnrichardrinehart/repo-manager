@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 const DEFAULT_DETECT_RELATED: bool = true;
+const DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED: bool = true;
+const DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED: bool = true;
 const CURRENT_CONFIG_VERSION: u32 = 1;
 const RPC_PROTOCOL_VERSION: u32 = 1;
 const BACKGROUND_FETCH_MIN_WAKE_SECONDS: u64 = 1;
@@ -42,7 +44,7 @@ const BACKGROUND_FETCH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const BACKGROUND_FETCH_TERM_GRACE: Duration = Duration::from_secs(10);
 const DEFAULT_TMP_REF_GRACE_PERIOD_SECONDS: u64 = 30 * 24 * 60 * 60;
 const REPO_VIEW_METADATA_FILE: &str = ".repo-manager-view.json";
-const REPO_VIEW_METADATA_VERSION: u32 = 1;
+const REPO_VIEW_METADATA_VERSION: u32 = 2;
 const CONFIG_SCHEMA_V1: &str = include_str!("../schemas/config/v1/schema.json");
 const NON_BARE_TRACKING_REASON: &str =
     "checkout is non-bare and will be converted to a bare repository when tracked";
@@ -245,6 +247,26 @@ struct DaemonConfigArgs {
         help = "Minimum interval between background fetches per tracked clone; disabled when unset"
     )]
     background_fetch_minimum_interval_seconds: Option<u64>,
+
+    #[arg(
+        long,
+        env = "REPO_MANAGER_KEEP_DEFAULT_BRANCH_UPDATED",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Fast-forward fork default branches locally to match canonical default branches (default: true)"
+    )]
+    keep_default_branch_updated: Option<bool>,
+
+    #[arg(
+        long,
+        env = "REPO_MANAGER_KEEP_DEFAULT_BRANCHES_ALIGNED",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Update fork default branch names locally when the canonical default branch changes (default: true)"
+    )]
+    keep_default_branches_aligned: Option<bool>,
 }
 
 #[derive(Debug, Subcommand, HelpTemplate)]
@@ -547,6 +569,24 @@ struct ForkArgs {
         help = "Immediate parent or canonical upstream Git URL or locator for this fork"
     )]
     canonical: String,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Per-fork override for keeping the fork's default branch fast-forwarded to canonical"
+    )]
+    keep_default_branch_updated: Option<bool>,
+
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        help = "Per-fork override for aligning the fork's default branch name with canonical"
+    )]
+    keep_default_branches_aligned: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -680,6 +720,55 @@ enum ReposSubcommand {
         long_about = "Change a managed repository relationship type.\n\nREPO_PATH is the root-relative path shown as `id` in `repo check --dump`, such as clones/github.com/example/repo. Absolute managed paths are also accepted.\n\nChanging to fork or mirror requires --canonical. The value may be the immediate fork/mirror parent or the ultimate canonical repository: another dumped repo path, a managed locator, or a Git URL/locator. If the parent is itself a fork/mirror, repo-manager records that immediate parent while materializing the new repository against the ultimate canonical bare repository."
     )]
     SetType(RepoSetTypeArgs),
+
+    #[command(
+        name = "set-fork-policy",
+        about = "Configure default-branch update and alignment policy for a fork",
+        long_about = "Configure per-fork overrides for keeping a fork's default branch fast-forwarded to its canonical repository (`keep-default-branch-updated`) and aligning its default branch name when canonical's default branch changes (`keep-default-branches-aligned`).\n\nAccepts `true`, `false`, or `default` (to inherit the global config default, which is `true`)."
+    )]
+    SetForkPolicy(RepoSetForkPolicyArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ForkPolicyValue {
+    True,
+    False,
+    Default,
+}
+
+impl ForkPolicyValue {
+    fn to_override(self) -> Option<bool> {
+        match self {
+            Self::True => Some(true),
+            Self::False => Some(false),
+            Self::Default => None,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RepoSetForkPolicyArgs {
+    #[arg(
+        value_name = "REPO_PATH",
+        help = "Root-relative or absolute managed fork repository path"
+    )]
+    repo_path: PathBuf,
+
+    #[arg(
+        long,
+        value_enum,
+        value_name = "true|false|default",
+        help = "Keep the fork's local default branch fast-forwarded to canonical"
+    )]
+    keep_default_branch_updated: Option<ForkPolicyValue>,
+
+    #[arg(
+        long,
+        value_enum,
+        value_name = "true|false|default",
+        help = "Align the fork's local default branch name with canonical"
+    )]
+    keep_default_branches_aligned: Option<ForkPolicyValue>,
 }
 
 #[derive(Debug, Args)]
@@ -950,6 +1039,8 @@ struct Config {
     forges: HashMap<String, ForgeConfig>,
     identities: IdentityMap,
     background_fetch_minimum_interval_seconds: Option<u64>,
+    keep_default_branch_updated: bool,
+    keep_default_branches_aligned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -959,6 +1050,9 @@ struct DaemonConfig {
     clone_start_ttl_minutes: u64,
     rpc_rate_limit_per_second: u32,
     background_fetch_minimum_interval_seconds: Option<u64>,
+    keep_default_branch_updated: bool,
+    keep_default_branches_aligned: bool,
+    identities: IdentityMap,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -985,6 +1079,16 @@ struct FileConfig {
     rpc_rate_limit_per_second: Option<u32>,
     #[serde(alias = "background-fetch-minimum-interval-seconds")]
     background_fetch_minimum_interval_seconds: Option<u64>,
+    #[serde(
+        alias = "keep-default-branch-updated",
+        skip_serializing_if = "Option::is_none"
+    )]
+    keep_default_branch_updated: Option<bool>,
+    #[serde(
+        alias = "keep-default-branches-aligned",
+        skip_serializing_if = "Option::is_none"
+    )]
+    keep_default_branches_aligned: Option<bool>,
     #[serde(alias = "create-default-visibility")]
     create_default_visibility: Option<RepoVisibility>,
     forges: Option<HashMap<String, ForgeConfig>>,
@@ -1181,6 +1285,26 @@ struct RepoTypeChangeResult {
 }
 
 #[derive(Debug, Serialize)]
+struct RepoForkPolicyResult {
+    action: &'static str,
+    id: String,
+    locator: Locator,
+    path: PathBuf,
+    default_branch: String,
+    keep_default_branch_updated: bool,
+    keep_default_branches_aligned: bool,
+    keep_default_branch_updated_override: Option<bool>,
+    keep_default_branches_aligned_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ForkPolicyDump {
+    default_branch: String,
+    keep_default_branch_updated: bool,
+    keep_default_branches_aligned: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct TrackedRepositoryDump {
     id: String,
     #[serde(rename = "type")]
@@ -1194,6 +1318,8 @@ struct TrackedRepositoryDump {
     canonical: Option<RepositoryRelationEndpoint>,
     dependents: Vec<RepositoryRelationEndpoint>,
     background_fetch: Option<BackgroundFetchState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_policy: Option<ForkPolicyDump>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1582,6 +1708,10 @@ struct RepoViewMetadata {
     refs_prefix: String,
     origin_url: String,
     default_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_default_branch_updated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_default_branches_aligned: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1958,7 +2088,15 @@ pub fn run() -> Result<()> {
             }
             RepositoryOperationCommands::Fork(args) => {
                 let db = Store::open(&config.state)?;
-                fork_repo(&config, &db, &output, &args.fork_url, &args.canonical)
+                fork_repo_with_policy(
+                    &config,
+                    &db,
+                    &output,
+                    &args.fork_url,
+                    &args.canonical,
+                    args.keep_default_branch_updated,
+                    args.keep_default_branches_aligned,
+                )
             }
             RepositoryOperationCommands::Check(args) => {
                 let db = Store::open(&config.state)?;
@@ -2001,6 +2139,9 @@ pub fn run() -> Result<()> {
                 let db = Store::open(&config.state)?;
                 match command.command {
                     ReposSubcommand::SetType(args) => repos_set_type(&config, &db, &output, args),
+                    ReposSubcommand::SetForkPolicy(args) => {
+                        repos_set_fork_policy(&config, &db, &output, args)
+                    }
                 }
             }
         },
@@ -2153,6 +2294,12 @@ impl Config {
         let identities = normalize_identities(file_config.identities.unwrap_or_default())?;
         let background_fetch_minimum_interval_seconds =
             file_config.background_fetch_minimum_interval_seconds;
+        let keep_default_branch_updated = file_config
+            .keep_default_branch_updated
+            .unwrap_or(DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED);
+        let keep_default_branches_aligned = file_config
+            .keep_default_branches_aligned
+            .unwrap_or(DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED);
         Ok(Self {
             config_path,
             state,
@@ -2169,6 +2316,8 @@ impl Config {
             forges,
             identities,
             background_fetch_minimum_interval_seconds,
+            keep_default_branch_updated,
+            keep_default_branches_aligned,
         })
     }
 }
@@ -2234,6 +2383,12 @@ impl FileConfig {
         self.background_fetch_minimum_interval_seconds = other
             .background_fetch_minimum_interval_seconds
             .or(self.background_fetch_minimum_interval_seconds);
+        self.keep_default_branch_updated = other
+            .keep_default_branch_updated
+            .or(self.keep_default_branch_updated);
+        self.keep_default_branches_aligned = other
+            .keep_default_branches_aligned
+            .or(self.keep_default_branches_aligned);
         self.create_default_visibility = other
             .create_default_visibility
             .or(self.create_default_visibility);
@@ -2323,6 +2478,15 @@ impl DaemonConfig {
         let background_fetch_minimum_interval_seconds = args
             .background_fetch_minimum_interval_seconds
             .or(file_config.background_fetch_minimum_interval_seconds);
+        let keep_default_branch_updated = args
+            .keep_default_branch_updated
+            .or(file_config.keep_default_branch_updated)
+            .unwrap_or(DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED);
+        let keep_default_branches_aligned = args
+            .keep_default_branches_aligned
+            .or(file_config.keep_default_branches_aligned)
+            .unwrap_or(DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED);
+        let identities = normalize_identities(file_config.identities.unwrap_or_default())?;
 
         Ok((
             Self {
@@ -2331,6 +2495,9 @@ impl DaemonConfig {
                 clone_start_ttl_minutes,
                 rpc_rate_limit_per_second,
                 background_fetch_minimum_interval_seconds,
+                keep_default_branch_updated,
+                keep_default_branches_aligned,
+                identities,
             },
             rpc_url,
         ))
@@ -2357,6 +2524,8 @@ fn setup_config(config: &Config, output: &Output, args: SetupArgs) -> Result<()>
         clone_start_ttl_minutes: None,
         rpc_rate_limit_per_second: None,
         background_fetch_minimum_interval_seconds: None,
+        keep_default_branch_updated: Some(config.keep_default_branch_updated),
+        keep_default_branches_aligned: Some(config.keep_default_branches_aligned),
         create_default_visibility: Some(config.create_default_visibility),
         forges: (!config.forges.is_empty()).then(|| config.forges.clone()),
         identities: (!config.identities.is_empty()).then(|| config.identities.clone()),
@@ -5243,7 +5412,7 @@ fn manage_repo(config: &Config, db: &Store, output: &Output, args: ManageArgs) -
             );
             (worktree_path, history_review_requested)
         } else {
-            let view = manage_dependent_checkout(
+            let mut view = manage_dependent_checkout(
                 config,
                 db,
                 &checkout_locator,
@@ -5256,10 +5425,11 @@ fn manage_repo(config: &Config, db: &Store, output: &Output, args: ManageArgs) -
                 Some(branch) => Some(
                     create_repo_view_worktree(
                         config,
-                        &view,
+                        &mut view,
                         &branch,
                         Some(&branch),
                         None,
+                        false,
                         false,
                         false,
                     )?
@@ -5796,12 +5966,25 @@ fn send_clone_cancelled(lifecycle: &CloneLifecycle, reason: &str) {
     );
 }
 
+#[cfg(test)]
 fn fork_repo(
     config: &Config,
     db: &Store,
     output: &Output,
     fork_url: &str,
     canonical_url: &str,
+) -> Result<()> {
+    fork_repo_with_policy(config, db, output, fork_url, canonical_url, None, None)
+}
+
+fn fork_repo_with_policy(
+    config: &Config,
+    db: &Store,
+    output: &Output,
+    fork_url: &str,
+    canonical_url: &str,
+    keep_default_branch_updated: Option<bool>,
+    keep_default_branches_aligned: Option<bool>,
 ) -> Result<()> {
     warn_pending_related(db)?;
     let (fork_locator, fork_remote_url) = resolve_remote_reference(fork_url)?;
@@ -5821,7 +6004,7 @@ fn fork_repo(
     fs::create_dir_all(fork_path.parent().context("fork path has no parent")?)?;
     let fork_ssh_command = identity_ssh_command(&config.identities, &fork_locator)?;
     ensure_managed_canonical_is_bare(&parent.storage)?;
-    let view = materialize_namespace_view(
+    let mut view = materialize_namespace_view(
         &fork_locator,
         &fork_path,
         &canonical_locator,
@@ -5829,6 +6012,18 @@ fn fork_repo(
         "fork",
         fork_url,
         fork_ssh_command.as_deref(),
+    )?;
+    if keep_default_branch_updated.is_some() || keep_default_branches_aligned.is_some() {
+        view.keep_default_branch_updated = keep_default_branch_updated;
+        view.keep_default_branches_aligned = keep_default_branches_aligned;
+        write_repo_view_metadata(&view)?;
+    }
+    let _ = sync_fork_default_branch(
+        &mut view,
+        config.keep_default_branch_updated,
+        config.keep_default_branches_aligned,
+        fork_ssh_command.as_deref(),
+        None,
     )?;
     db.upsert_repo(&canonical_locator, &canonical_path, None)?;
     let fork_id = db.upsert_repo(&fork_locator, &fork_path, Some(&canonical_locator.key()))?;
@@ -5965,6 +6160,8 @@ fn materialize_namespace_view(
         refs_prefix,
         origin_url: origin_url.to_string(),
         default_branch,
+        keep_default_branch_updated: None,
+        keep_default_branches_aligned: None,
     };
 
     if path.exists() && read_repo_view_metadata(path)?.is_none() {
@@ -5990,11 +6187,14 @@ fn materialize_namespace_view(
         }
         Err(error) => return Err(error),
     }
+    if relationship == "fork" {
+        let _ = mirror_canonical_origin_refs_into_view(&view);
+    }
     ensure_repo_view_default_branch(&view)?;
     Ok(view)
 }
 
-fn repo_view_refs_prefix(relationship: &str, locator: &Locator) -> String {
+fn repo_view_git_namespace(relationship: &str, locator: &Locator) -> String {
     let plural = match relationship {
         "mirror" => "mirrors",
         "predecessor" => "predecessors",
@@ -6002,9 +6202,204 @@ fn repo_view_refs_prefix(relationship: &str, locator: &Locator) -> String {
         _ => "forks",
     };
     format!(
-        "refs/repo-manager/{plural}/{}",
+        "repo-manager-{plural}-{}",
         sanitize_remote_name(&locator.key())
     )
+}
+
+fn repo_view_refs_prefix(relationship: &str, locator: &Locator) -> String {
+    format!(
+        "refs/namespaces/{}/refs",
+        repo_view_git_namespace(relationship, locator)
+    )
+}
+
+fn git_namespace_for_refs_prefix(refs_prefix: &str) -> Option<String> {
+    let inner = refs_prefix
+        .strip_prefix("refs/namespaces/")?
+        .strip_suffix("/refs")?;
+    let mut parts = Vec::new();
+    for part in inner.split("/refs/namespaces/") {
+        if part.is_empty() || part.contains('/') {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn git_supports_local_namespace_config() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| probe_git_local_namespace_config().unwrap_or(false))
+}
+
+fn probe_git_local_namespace_config() -> Result<bool> {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = env::temp_dir().join(format!(
+        "repo-manager-ns-probe-{}-{}",
+        std::process::id(),
+        generate_client_id()?
+    ));
+    fs::create_dir_all(&root)?;
+    let _cleanup = CleanupDir(root.clone());
+    let bare = root.join("probe.git");
+    let status = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_NAMESPACE")
+        .args(["init", "--bare"])
+        .arg(&bare)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Ok(false);
+    }
+    let tree = git_dir_output(
+        &bare,
+        ["hash-object", "-t", "tree", "/dev/null"],
+        "empty tree",
+    )?;
+    let commit_out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .env("GIT_NAMESPACE", "")
+        .env("GIT_AUTHOR_NAME", "probe")
+        .env("GIT_AUTHOR_EMAIL", "probe@example.com")
+        .env("GIT_COMMITTER_NAME", "probe")
+        .env("GIT_COMMITTER_EMAIL", "probe@example.com")
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["commit-tree", tree.trim(), "-m", "probe"])
+        .output()?;
+    if !commit_out.status.success() {
+        return Ok(false);
+    }
+    let oid = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+    git_dir_update_ref(&bare, "refs/namespaces/probe/refs/heads/main", &oid)?;
+    run_git_in(&bare, ["config", "extensions.worktreeConfig", "true"])?;
+    set_git_config_value(&bare.join("config.worktree"), "core.namespace", "probe")?;
+    let check = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_NAMESPACE")
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .output()?;
+    Ok(check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == oid)
+}
+
+fn worktree_configured_namespace(worktree_path: &Path) -> Option<String> {
+    let git_dir = worktree_git_dir(worktree_path).ok()?;
+    let config_path = git_dir.join("config.worktree");
+    if !config_path.exists() {
+        return None;
+    }
+    let output = Command::new("git")
+        .args(["config", "--file"])
+        .arg(&config_path)
+        .args(["--get", "core.namespace"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn migrate_repo_view_to_git_namespace(
+    view: &mut RepoViewMetadata,
+    default_keep_updated: bool,
+) -> Result<String> {
+    if let Some(ns) = git_namespace_for_refs_prefix(&view.refs_prefix) {
+        return Ok(ns);
+    }
+    let ns = repo_view_git_namespace(&view.relationship, &view.locator);
+    let new_prefix = format!("refs/namespaces/{ns}/refs");
+    let old_prefix = view.refs_prefix.clone();
+    let old_refs = refs_under(&view.canonical_path, &old_prefix)?;
+    for (refname, oid) in &old_refs {
+        let Some(rest) = refname.strip_prefix(&format!("{old_prefix}/")) else {
+            continue;
+        };
+        let mapped_rest = if view.relationship == "fork" {
+            if let Some(branch) = rest.strip_prefix("remotes/origin/") {
+                format!("remotes/fork/{branch}")
+            } else {
+                rest.to_string()
+            }
+        } else {
+            rest.to_string()
+        };
+        let new_ref = format!("{new_prefix}/{mapped_rest}");
+        if !git_dir_ref_exists(&view.canonical_path, &new_ref)? {
+            git_dir_update_ref(&view.canonical_path, &new_ref, oid)?;
+        }
+    }
+
+    let old_heads = format!("{old_prefix}/heads/");
+    let use_local_ns = git_supports_local_namespace_config();
+    let canonical_default = canonical_default_branch_local(&view.canonical_path);
+    let effective_update = view
+        .keep_default_branch_updated
+        .unwrap_or(default_keep_updated);
+    if let Ok(worktrees) = linked_worktrees(&view.canonical_path) {
+        for wt in worktrees {
+            let Some(branch_ref) = wt.branch() else {
+                continue;
+            };
+            let Some(branch_name) = branch_ref.strip_prefix(&old_heads) else {
+                continue;
+            };
+            let _ = configure_worktree_config(&view.canonical_path, true);
+            let _ = run_git_in(
+                &wt.path,
+                ["config", "--worktree", "core.namespace", ns.as_str()],
+            );
+            let new_head_ref = if use_local_ns {
+                format!("refs/heads/{branch_name}")
+            } else {
+                format!("{new_prefix}/heads/{branch_name}")
+            };
+            let _ = set_worktree_head(&wt.path, &new_head_ref);
+            let _ = configure_repo_view_worktree_remote_for_branch(
+                view,
+                &wt.path,
+                branch_name,
+                use_local_ns,
+                effective_update,
+                canonical_default.as_deref(),
+            );
+        }
+    }
+
+    view.refs_prefix = new_prefix;
+    view.version = REPO_VIEW_METADATA_VERSION;
+    write_repo_view_metadata(view)?;
+    if !old_refs.is_empty() {
+        let names = old_refs
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        let _ = delete_refs(&view.canonical_path, &names);
+    }
+    Ok(ns)
 }
 
 /// The branch HEAD names in the checkout or bare repository at `path`.
@@ -6041,9 +6436,9 @@ fn read_repo_view_metadata(path: &Path) -> Result<Option<RepoViewMetadata>> {
             .with_context(|| format!("reading {}", metadata_path.display()))?,
     )
     .with_context(|| format!("parsing {}", metadata_path.display()))?;
-    // Version 2 views use `refs/namespaces/repo-manager/` prefixes. Both
-    // versions record their prefix, which every reader uses as given.
-    if view.version != REPO_VIEW_METADATA_VERSION && view.version != 2 {
+    // Version 1 views use `refs/repo-manager/` prefixes and version 2 views use
+    // `refs/namespaces/` prefixes. Both record their prefix, which readers use.
+    if view.version != 1 && view.version != REPO_VIEW_METADATA_VERSION {
         bail!(
             "unsupported repo-manager view version {} in {}",
             view.version,
@@ -6053,65 +6448,562 @@ fn read_repo_view_metadata(path: &Path) -> Result<Option<RepoViewMetadata>> {
     Ok(Some(view))
 }
 
+fn repo_view_remote_name(view: &RepoViewMetadata) -> &'static str {
+    if view.relationship == "fork" {
+        "fork"
+    } else {
+        "origin"
+    }
+}
+
 /// Fetch a view's origin into its namespace inside the canonical bare
 /// repository. The canonical repository's `core.sshCommand` belongs to the
 /// canonical locator, so the view's own SSH command comes via the environment.
 fn fetch_repo_view(view: &RepoViewMetadata, remote: &str, ssh_command: Option<&str>) -> Result<()> {
-    if remote != "origin" {
-        bail!("repo-manager namespace views currently support only `origin`, got `{remote}`");
+    fetch_repo_view_with_timeout(view, remote, ssh_command, None)
+}
+
+fn fetch_repo_view_with_timeout(
+    view: &RepoViewMetadata,
+    remote: &str,
+    ssh_command: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    if remote != "origin" && !(view.relationship == "fork" && remote == "fork") {
+        bail!(
+            "repo-manager namespace views currently support only `origin`{}, got `{remote}`",
+            if view.relationship == "fork" {
+                " or `fork`"
+            } else {
+                ""
+            }
+        );
     }
-    let heads_refspec = format!("+refs/heads/*:{}/remotes/origin/*", view.refs_prefix);
+    let remote_ns = repo_view_remote_name(view);
+    let heads_refspec = format!("+refs/heads/*:{}/remotes/{remote_ns}/*", view.refs_prefix);
     let tags_refspec = format!("+refs/tags/*:{}/tags/*", view.refs_prefix);
     let mut command = git_dir_command(&view.canonical_path);
     set_git_ssh_command(&mut command, ssh_command);
-    let status = command
+    command
         .args(["fetch", "--prune", "--no-tags", &view.origin_url])
         .arg(heads_refspec)
-        .arg(tags_refspec)
-        .status()
-        .with_context(|| {
+        .arg(tags_refspec);
+    if let Some(timeout) = timeout {
+        run_command_with_timeout(
+            command,
+            &format!(
+                "fetching {} into namespace {}",
+                view.origin_url, view.refs_prefix
+            ),
+            timeout,
+            BACKGROUND_FETCH_TERM_GRACE,
+        )
+    } else {
+        let status = command.status().with_context(|| {
             format!(
                 "fetching {} into namespace {}",
                 view.origin_url, view.refs_prefix
             )
         })?;
-    if !status.success() {
-        bail!("git fetch failed with status {status}");
+        if !status.success() {
+            bail!("git fetch failed with status {status}");
+        }
+        Ok(())
+    }
+}
+
+fn mirror_canonical_origin_refs_into_view(view: &RepoViewMetadata) -> Result<()> {
+    if view.relationship != "fork" {
+        return Ok(());
+    }
+    let canonical_refs = refs_under(&view.canonical_path, "refs/remotes/origin")?;
+    let target_prefix = format!("{}/remotes/origin", view.refs_prefix);
+    let mut keep = HashSet::new();
+    for (refname, oid) in &canonical_refs {
+        let Some(rest) = refname.strip_prefix("refs/remotes/origin/") else {
+            continue;
+        };
+        if rest == "HEAD" {
+            continue;
+        }
+        let target_ref = format!("{target_prefix}/{rest}");
+        git_dir_update_ref(&view.canonical_path, &target_ref, oid)?;
+        keep.insert(target_ref);
+    }
+    let existing = refs_under(&view.canonical_path, &target_prefix)?;
+    let stale = existing
+        .into_iter()
+        .filter_map(|(name, _)| {
+            if name == format!("{target_prefix}/HEAD") || keep.contains(&name) {
+                None
+            } else {
+                Some(name)
+            }
+        })
+        .collect::<Vec<_>>();
+    if !stale.is_empty() {
+        let _ = delete_refs(&view.canonical_path, &stale);
+    }
+    if let Some(canon_default) = canonical_default_branch_local(&view.canonical_path)
+        && git_dir_ref_exists(
+            &view.canonical_path,
+            &format!("{target_prefix}/{canon_default}"),
+        )?
+    {
+        let _ = git_dir_command(&view.canonical_path)
+            .args([
+                "symbolic-ref",
+                &format!("{target_prefix}/HEAD"),
+                &format!("{target_prefix}/{canon_default}"),
+            ])
+            .status();
     }
     Ok(())
 }
 
 fn ensure_repo_view_default_branch(view: &RepoViewMetadata) -> Result<()> {
-    let remote_ref = format!(
+    let remote_ns = repo_view_remote_name(view);
+    let primary_remote_ref = format!(
+        "{}/remotes/{remote_ns}/{}",
+        view.refs_prefix, view.default_branch
+    );
+    let fallback_remote_ref = format!(
         "{}/remotes/origin/{}",
         view.refs_prefix, view.default_branch
     );
     let local_ref = format!("{}/heads/{}", view.refs_prefix, view.default_branch);
-    if git_dir_ref_exists(&view.canonical_path, &remote_ref)?
-        && !git_dir_ref_exists(&view.canonical_path, &local_ref)?
-    {
-        let target = git_dir_output(
-            &view.canonical_path,
-            ["rev-parse", &remote_ref],
-            "resolving repo view default branch",
-        )?;
-        git_dir_update_ref(&view.canonical_path, &local_ref, target.trim())?;
+    if !git_dir_ref_exists(&view.canonical_path, &local_ref)? {
+        let remote_ref = if git_dir_ref_exists(&view.canonical_path, &primary_remote_ref)? {
+            Some(primary_remote_ref)
+        } else if git_dir_ref_exists(&view.canonical_path, &fallback_remote_ref)? {
+            Some(fallback_remote_ref)
+        } else {
+            None
+        };
+        if let Some(remote_ref) = remote_ref {
+            let target = git_dir_output(
+                &view.canonical_path,
+                ["rev-parse", &remote_ref],
+                "resolving repo view default branch",
+            )?;
+            git_dir_update_ref(&view.canonical_path, &local_ref, target.trim())?;
+        }
     }
     Ok(())
 }
 
+fn canonical_default_branch_local(canonical_path: &Path) -> Option<String> {
+    if let Ok(output) = git_dir_command(canonical_path)
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .output()
+        && output.status.success()
+    {
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some(branch) = target.strip_prefix("refs/remotes/origin/")
+            && !branch.is_empty()
+        {
+            return Some(branch.to_string());
+        }
+    }
+    local_head_branch(canonical_path)
+}
+
+fn refresh_canonical_origin_head(
+    canonical_path: &Path,
+    timeout: Option<Duration>,
+) -> Result<Option<String>> {
+    let Some(origin_url) = git_remote_url(canonical_path, "origin")? else {
+        return Ok(canonical_default_branch_local(canonical_path));
+    };
+    let ssh_command = git_output_optional(
+        canonical_path,
+        ["config", "--get", "core.sshCommand"],
+        "reading core.sshCommand",
+    )?
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    let detected = match remote_default_branch_from_url_with_timeout(
+        &origin_url,
+        ssh_command.as_deref(),
+        timeout,
+    ) {
+        Ok(branch) => branch,
+        Err(error) => {
+            debug!(
+                "could not query origin default branch for {}: {error:#}",
+                canonical_path.display()
+            );
+            None
+        }
+    };
+    if let Some(ref branch) = detected {
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        if git_dir_ref_exists(canonical_path, &remote_ref)? {
+            let _ = git_dir_command(canonical_path)
+                .args(["symbolic-ref", "refs/remotes/origin/HEAD", &remote_ref])
+                .status();
+        }
+        return Ok(detected);
+    }
+    Ok(canonical_default_branch_local(canonical_path))
+}
+
+fn canonical_default_branch_oid(canonical_path: &Path, branch: &str) -> Result<Option<String>> {
+    for candidate in [
+        format!("refs/remotes/origin/{branch}"),
+        format!("refs/heads/{branch}"),
+    ] {
+        if git_dir_ref_exists(canonical_path, &candidate)? {
+            let oid = git_dir_output(
+                canonical_path,
+                ["rev-parse", &candidate],
+                "resolving canonical default branch commit",
+            )?;
+            return Ok(Some(oid.trim().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn git_dir_is_ancestor(git_dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let status = git_dir_command(git_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .with_context(|| format!("checking ancestry in {}", git_dir.display()))?;
+    Ok(status.success())
+}
+
+fn worktree_has_in_progress_operation(worktree_path: &Path) -> bool {
+    let Ok(git_dir) = worktree_git_dir(worktree_path) else {
+        return true;
+    };
+    [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|marker| git_dir.join(marker).exists())
+}
+
+fn is_worktree_clean_for_sync(worktree_path: &Path) -> bool {
+    if worktree_has_in_progress_operation(worktree_path) {
+        return false;
+    }
+    let Ok(output) = git_command(worktree_path)
+        .args(["status", "--porcelain=v1", "--untracked-files=no"])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+fn fork_worktrees_on_branch(view: &RepoViewMetadata, branch: &str) -> Result<Vec<PathBuf>> {
+    let view_ns = git_namespace_for_refs_prefix(&view.refs_prefix);
+    let namespaced_head = format!("{}/heads/{branch}", view.refs_prefix);
+    let logical_head = format!("refs/heads/{branch}");
+    let mut matches = Vec::new();
+    for wt in linked_worktrees(&view.canonical_path)? {
+        let Some(wt_branch) = wt.branch() else {
+            continue;
+        };
+        if wt_branch == namespaced_head {
+            matches.push(wt.path);
+            continue;
+        }
+        if wt_branch == logical_head
+            && let Some(ref ns) = view_ns
+            && worktree_configured_namespace(&wt.path).as_deref() == Some(ns.as_str())
+        {
+            matches.push(wt.path);
+        }
+    }
+    Ok(matches)
+}
+
+fn fast_forward_fork_worktree(
+    view: &RepoViewMetadata,
+    worktree_path: &Path,
+    branch: &str,
+    from_oid: &str,
+    to_oid: &str,
+) -> Result<bool> {
+    if !is_worktree_clean_for_sync(worktree_path) {
+        warn!(
+            "skipping default-branch fast-forward for dirty worktree {}",
+            worktree_path.display()
+        );
+        return Ok(false);
+    }
+    let use_local_ns = git_supports_local_namespace_config()
+        && worktree_configured_namespace(worktree_path).is_some();
+    if use_local_ns {
+        let status = git_command(worktree_path)
+            .args(["merge", "--ff-only", "--quiet", to_oid])
+            .status()
+            .with_context(|| {
+                format!(
+                    "fast-forwarding worktree {} to {to_oid}",
+                    worktree_path.display()
+                )
+            })?;
+        Ok(status.success())
+    } else {
+        let status = git_command(worktree_path)
+            .args(["read-tree", "-m", "-u", from_oid, to_oid])
+            .status()
+            .with_context(|| {
+                format!(
+                    "updating worktree {} from {from_oid} to {to_oid}",
+                    worktree_path.display()
+                )
+            })?;
+        if !status.success() {
+            return Ok(false);
+        }
+        let local_ref = format!("{}/heads/{branch}", view.refs_prefix);
+        git_dir_update_ref(&view.canonical_path, &local_ref, to_oid)?;
+        Ok(true)
+    }
+}
+
+fn sync_fork_default_branch(
+    view: &mut RepoViewMetadata,
+    default_keep_updated: bool,
+    default_keep_aligned: bool,
+    fork_ssh_command: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<bool> {
+    if view.relationship != "fork" {
+        return Ok(false);
+    }
+    let _ = mirror_canonical_origin_refs_into_view(view);
+    let align = view
+        .keep_default_branches_aligned
+        .unwrap_or(default_keep_aligned);
+    let update = view
+        .keep_default_branch_updated
+        .unwrap_or(default_keep_updated);
+
+    let canon_default = canonical_default_branch_local(&view.canonical_path).or_else(|| {
+        refresh_canonical_origin_head(&view.canonical_path, timeout)
+            .ok()
+            .flatten()
+    });
+    let mut changed = false;
+
+    if align {
+        if let Some(ref canon_branch) = canon_default
+            && view.default_branch != *canon_branch
+        {
+            let old_default = view.default_branch.clone();
+            let old_worktrees = fork_worktrees_on_branch(view, &old_default)?;
+            let new_local_ref = format!("{}/heads/{canon_branch}", view.refs_prefix);
+            if !git_dir_ref_exists(&view.canonical_path, &new_local_ref)? {
+                let target_oid = if update {
+                    canonical_default_branch_oid(&view.canonical_path, canon_branch)?
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    let fork_remote_ref =
+                        format!("{}/remotes/fork/{canon_branch}", view.refs_prefix);
+                    git_dir_ref_exists(&view.canonical_path, &fork_remote_ref)
+                        .ok()
+                        .filter(|exists| *exists)
+                        .and_then(|_| {
+                            git_dir_output(
+                                &view.canonical_path,
+                                ["rev-parse", &fork_remote_ref],
+                                "fork remote default",
+                            )
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                        })
+                })
+                .or_else(|| {
+                    let old_local_ref = format!("{}/heads/{old_default}", view.refs_prefix);
+                    git_dir_ref_exists(&view.canonical_path, &old_local_ref)
+                        .ok()
+                        .filter(|exists| *exists)
+                        .and_then(|_| {
+                            git_dir_output(
+                                &view.canonical_path,
+                                ["rev-parse", &old_local_ref],
+                                "old fork default",
+                            )
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                        })
+                });
+                if let Some(oid) = target_oid {
+                    git_dir_update_ref(&view.canonical_path, &new_local_ref, &oid)?;
+                }
+            }
+            view.default_branch = canon_branch.clone();
+            write_repo_view_metadata(view)?;
+            changed = true;
+
+            let use_local_ns = git_supports_local_namespace_config();
+            for wt_path in old_worktrees {
+                if !is_worktree_clean_for_sync(&wt_path) {
+                    warn!(
+                        "fork {} default branch aligned to {}, but worktree {} is dirty; leaving it on {}",
+                        view.locator.key(),
+                        canon_branch,
+                        wt_path.display(),
+                        old_default
+                    );
+                    continue;
+                }
+                if git_dir_ref_exists(&view.canonical_path, &new_local_ref)? {
+                    let target_head =
+                        if use_local_ns && worktree_configured_namespace(&wt_path).is_some() {
+                            format!("refs/heads/{canon_branch}")
+                        } else {
+                            new_local_ref.clone()
+                        };
+                    let new_oid = git_dir_output(
+                        &view.canonical_path,
+                        ["rev-parse", &new_local_ref],
+                        "reading aligned default branch commit",
+                    )?;
+                    let old_oid =
+                        git_output(&wt_path, ["rev-parse", "HEAD"], "reading worktree HEAD")?;
+                    let read_ok = if old_oid.trim() == new_oid.trim() {
+                        true
+                    } else {
+                        git_command(&wt_path)
+                            .args(["read-tree", "-m", "-u", old_oid.trim(), new_oid.trim()])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    };
+                    if read_ok {
+                        let _ = set_worktree_head(&wt_path, &target_head);
+                        let _ = configure_repo_view_worktree_remote_for_branch(
+                            view,
+                            &wt_path,
+                            canon_branch,
+                            use_local_ns && worktree_configured_namespace(&wt_path).is_some(),
+                            update,
+                            Some(canon_branch.as_str()),
+                        );
+                    }
+                }
+            }
+        }
+    } else if let Ok(Some(fork_remote_default)) =
+        remote_default_branch_from_url_with_timeout(&view.origin_url, fork_ssh_command, timeout)
+        && view.default_branch != fork_remote_default
+    {
+        view.default_branch = fork_remote_default;
+        write_repo_view_metadata(view)?;
+        changed = true;
+    }
+
+    if update {
+        let target_branch = canon_default
+            .as_deref()
+            .unwrap_or(view.default_branch.as_str());
+        if let Some(canon_oid) = canonical_default_branch_oid(&view.canonical_path, target_branch)?
+        {
+            let fork_default = view.default_branch.clone();
+            let fork_local_ref = format!("{}/heads/{fork_default}", view.refs_prefix);
+            if !git_dir_ref_exists(&view.canonical_path, &fork_local_ref)? {
+                git_dir_update_ref(&view.canonical_path, &fork_local_ref, &canon_oid)?;
+                changed = true;
+            } else {
+                let fork_oid = git_dir_output(
+                    &view.canonical_path,
+                    ["rev-parse", &fork_local_ref],
+                    "reading fork default branch commit",
+                )?
+                .trim()
+                .to_string();
+                if fork_oid != canon_oid {
+                    if git_dir_is_ancestor(&view.canonical_path, &fork_oid, &canon_oid)? {
+                        let checked_out = fork_worktrees_on_branch(view, &fork_default)?;
+                        if checked_out.is_empty() {
+                            git_dir_update_ref(&view.canonical_path, &fork_local_ref, &canon_oid)?;
+                            changed = true;
+                        } else {
+                            let all_clean = checked_out
+                                .iter()
+                                .all(|wt_path| is_worktree_clean_for_sync(wt_path));
+                            if all_clean {
+                                for wt_path in &checked_out {
+                                    if fast_forward_fork_worktree(
+                                        view,
+                                        wt_path,
+                                        &fork_default,
+                                        &fork_oid,
+                                        &canon_oid,
+                                    )? {
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                warn!(
+                                    "skipping default-branch fast-forward for fork {} because a worktree on {} has uncommitted changes",
+                                    view.locator.key(),
+                                    fork_default
+                                );
+                            }
+                        }
+                    } else {
+                        debug!(
+                            "fork {} default branch {} ({}) has diverged from canonical {} ({}); skipping fast-forward",
+                            view.locator.key(),
+                            fork_default,
+                            fork_oid,
+                            target_branch,
+                            canon_oid
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(changed)
+}
+
 fn remote_default_branch_from_url(url: &str, ssh_command: Option<&str>) -> Result<Option<String>> {
+    remote_default_branch_from_url_with_timeout(url, ssh_command, None)
+}
+
+fn remote_default_branch_from_url_with_timeout(
+    url: &str,
+    ssh_command: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Option<String>> {
     let mut command = Command::new("git");
     command
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_PREFIX");
+        .env_remove("GIT_PREFIX")
+        .env_remove("GIT_NAMESPACE");
     set_git_ssh_command(&mut command, ssh_command);
-    let output = command
-        .args(["ls-remote", "--symref", url, "HEAD"])
-        .output()
-        .with_context(|| format!("reading remote default branch for {url}"))?;
+    command.args(["ls-remote", "--symref", url, "HEAD"]);
+    let output = if let Some(timeout) = timeout {
+        command_output_with_timeout(
+            command,
+            &format!("reading remote default branch for {url}"),
+            timeout,
+            BACKGROUND_FETCH_TERM_GRACE,
+        )?
+    } else {
+        command
+            .output()
+            .with_context(|| format!("reading remote default branch for {url}"))?
+    };
     if !output.status.success() {
         return Ok(None);
     }
@@ -6121,6 +7013,56 @@ fn remote_default_branch_from_url(url: &str, ssh_command: Option<&str>) -> Resul
         let (branch, head) = rest.split_once('\t')?;
         (head == "HEAD").then(|| branch.to_string())
     }))
+}
+
+fn command_output_with_timeout(
+    mut command: Command,
+    label: &str,
+    timeout: Duration,
+    grace: Duration,
+) -> Result<std::process::Output> {
+    const POLL: Duration = Duration::from_millis(100);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting {label}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child
+            .try_wait()
+            .with_context(|| format!("waiting for {label}"))?
+            .is_some()
+        {
+            return child
+                .wait_with_output()
+                .with_context(|| format!("collecting output for {label}"));
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let grace_deadline = Instant::now() + grace;
+            while Instant::now() < grace_deadline {
+                if child.try_wait()?.is_some() {
+                    bail!("{label} timed out after {}s", timeout.as_secs());
+                }
+                thread::sleep(POLL);
+            }
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{label} timed out after {}s", timeout.as_secs());
+        }
+        thread::sleep(POLL);
+    }
 }
 
 fn repo_context(config: &Config, db: &Store, dir: Option<&Path>) -> Result<RepoContext> {
@@ -6308,9 +7250,22 @@ fn fetch_repo(
 ) -> Result<()> {
     let context = repo_context(config, db, dir)?;
     match context {
-        RepoContext::View(view) => {
+        RepoContext::View(mut view) => {
+            let _ =
+                migrate_repo_view_to_git_namespace(&mut view, config.keep_default_branch_updated)?;
             let ssh_command = identity_ssh_command(&config.identities, &view.locator)?;
             fetch_repo_view(&view, &args.remote, ssh_command.as_deref())?;
+            if view.relationship == "fork" {
+                let _ = fetch_remote_updating_refs(&view.canonical_path, "origin", None);
+                let _ = refresh_canonical_origin_head(&view.canonical_path, None);
+                let _ = sync_fork_default_branch(
+                    &mut view,
+                    config.keep_default_branch_updated,
+                    config.keep_default_branches_aligned,
+                    ssh_command.as_deref(),
+                    None,
+                )?;
+            }
             ensure_repo_view_default_branch(&view)?;
             output_fetch(
                 output,
@@ -6325,6 +7280,9 @@ fn fetch_repo(
         }
         RepoContext::Managed(repo) => {
             fetch_remote_updating_refs(&repo.path, &args.remote, None)?;
+            if args.remote == "origin" {
+                let _ = refresh_canonical_origin_head(&repo.path, None);
+            }
             output_fetch(
                 output,
                 &FetchResult {
@@ -6436,15 +7394,22 @@ fn resolve_repo_view_start_ref(
 ) -> Result<String> {
     let candidates = match start_point {
         Some(start_point) => {
-            let remote_branch = start_point.strip_prefix("origin/").unwrap_or(start_point);
-            vec![
-                format!("{}/heads/{start_point}", view.refs_prefix),
-                format!("{}/remotes/origin/{remote_branch}", view.refs_prefix),
-                start_point.to_string(),
-            ]
+            let mut candidates = vec![format!("{}/heads/{start_point}", view.refs_prefix)];
+            if let Some(branch) = start_point.strip_prefix("fork/") {
+                candidates.push(format!("{}/remotes/fork/{branch}", view.refs_prefix));
+            } else if let Some(branch) = start_point.strip_prefix("origin/") {
+                candidates.push(format!("{}/remotes/fork/{branch}", view.refs_prefix));
+                candidates.push(format!("{}/remotes/origin/{branch}", view.refs_prefix));
+            } else {
+                candidates.push(format!("{}/remotes/fork/{start_point}", view.refs_prefix));
+                candidates.push(format!("{}/remotes/origin/{start_point}", view.refs_prefix));
+            }
+            candidates.push(start_point.to_string());
+            candidates
         }
         None => vec![
             format!("{}/heads/{}", view.refs_prefix, view.default_branch),
+            format!("{}/remotes/fork/{}", view.refs_prefix, view.default_branch),
             format!(
                 "{}/remotes/origin/{}",
                 view.refs_prefix, view.default_branch
@@ -6501,6 +7466,22 @@ fn check_dump_report(config: &Config, db: &Store) -> Result<CheckDump> {
         } else {
             "missing".to_string()
         };
+        let fork_policy = if exists && repo.repo_type == "fork" {
+            read_repo_view_metadata(&repo.path)
+                .ok()
+                .flatten()
+                .map(|view| ForkPolicyDump {
+                    default_branch: view.default_branch.clone(),
+                    keep_default_branch_updated: view
+                        .keep_default_branch_updated
+                        .unwrap_or(config.keep_default_branch_updated),
+                    keep_default_branches_aligned: view
+                        .keep_default_branches_aligned
+                        .unwrap_or(config.keep_default_branches_aligned),
+                })
+        } else {
+            None
+        };
         tracked_repositories.push(TrackedRepositoryDump {
             id: repo.id,
             repo_type: repo.repo_type,
@@ -6513,6 +7494,7 @@ fn check_dump_report(config: &Config, db: &Store) -> Result<CheckDump> {
             canonical: repo.canonical,
             dependents: repo.dependents,
             background_fetch: background_fetch.get(&repo.db_id).cloned(),
+            fork_policy,
         });
     }
 
@@ -6847,6 +7829,83 @@ fn managed_repo_by_path_id(
         .into_iter()
         .find(|repo| comparable_path(&repo.path) == comparable_path(&expected_path))
         .ok_or_else(|| anyhow!("unknown managed repository path: {}", repo_path.display()))
+}
+
+fn repos_set_fork_policy(
+    config: &Config,
+    db: &Store,
+    output: &Output,
+    args: RepoSetForkPolicyArgs,
+) -> Result<()> {
+    if args.keep_default_branch_updated.is_none() && args.keep_default_branches_aligned.is_none() {
+        bail!(
+            "specify at least one of --keep-default-branch-updated or --keep-default-branches-aligned"
+        );
+    }
+    let repo = managed_repo_by_path_id(config, db, &args.repo_path)?;
+    let Some(mut view) = read_repo_view_metadata(&repo.path)? else {
+        bail!(
+            "repository {} is not a fork view; fork policy applies only to fork views",
+            repo.path.display()
+        );
+    };
+    if view.relationship != "fork" {
+        bail!(
+            "repository {} has relationship `{}`, not `fork`",
+            repo.path.display(),
+            view.relationship
+        );
+    }
+    if let Some(val) = args.keep_default_branch_updated {
+        view.keep_default_branch_updated = val.to_override();
+    }
+    if let Some(val) = args.keep_default_branches_aligned {
+        view.keep_default_branches_aligned = val.to_override();
+    }
+    write_repo_view_metadata(&view)?;
+
+    let effective_update = view
+        .keep_default_branch_updated
+        .unwrap_or(config.keep_default_branch_updated);
+    let effective_align = view
+        .keep_default_branches_aligned
+        .unwrap_or(config.keep_default_branches_aligned);
+    let use_local_ns = git_supports_local_namespace_config();
+    let canonical_default = canonical_default_branch_local(&view.canonical_path);
+    for wt_path in fork_worktrees_on_branch(&view, &view.default_branch)? {
+        let wt_uses_local_ns = use_local_ns && worktree_configured_namespace(&wt_path).is_some();
+        let _ = configure_repo_view_worktree_remote_for_branch(
+            &view,
+            &wt_path,
+            &view.default_branch,
+            wt_uses_local_ns,
+            effective_update,
+            canonical_default.as_deref(),
+        );
+    }
+
+    let result = RepoForkPolicyResult {
+        action: "repos-set-fork-policy",
+        id: repository_path_id(config, &repo.path),
+        locator: view.locator,
+        path: view.path,
+        default_branch: view.default_branch,
+        keep_default_branch_updated: effective_update,
+        keep_default_branches_aligned: effective_align,
+        keep_default_branch_updated_override: view.keep_default_branch_updated,
+        keep_default_branches_aligned_override: view.keep_default_branches_aligned,
+    };
+    if output.json {
+        return print_json(&result);
+    }
+    println!(
+        "updated fork policy for {}: keep-default-branch-updated={}, keep-default-branches-aligned={} (default branch: {})",
+        result.id,
+        result.keep_default_branch_updated,
+        result.keep_default_branches_aligned,
+        result.default_branch
+    );
+    Ok(())
 }
 
 fn repos_set_type(
@@ -8381,13 +9440,14 @@ fn add_worktree(
         anyhow!("worktree name is required unless cwd or --dir selects a repository")
     })?;
     let locator = Locator::parse(&canonical_url)?;
-    if let Some(view) = read_repo_view_metadata(&locator_path(&config.clone_root, &locator))? {
+    if let Some(mut view) = read_repo_view_metadata(&locator_path(&config.clone_root, &locator))? {
         let plan = create_repo_view_worktree(
             config,
-            &view,
+            &mut view,
             name,
             args.start_point.as_deref(),
             args.branch.as_deref(),
+            args.detach,
             args.force,
             args.reset,
         )?;
@@ -8505,16 +9565,18 @@ fn add_repo_view_worktree(
     view: &RepoViewMetadata,
     args: WorktreeAddArgs,
 ) -> Result<()> {
+    let mut view = view.clone();
     let start_point = args
         .name_or_start_point
         .as_deref()
         .or(args.start_point.as_deref());
     let plan = create_repo_view_worktree(
         config,
-        view,
+        &mut view,
         &args.repo_or_name,
         start_point,
         args.branch.as_deref(),
+        args.detach,
         args.force,
         args.reset,
     )?;
@@ -8524,36 +9586,54 @@ fn add_repo_view_worktree(
 /// Check out a view under the dev-worktree root. A start point inside the
 /// view's own branch namespace, or `--branch`, gives the worktree a branch
 /// HEAD and a fork-safe push target; anything else leaves it detached.
+#[allow(clippy::too_many_arguments)]
 fn create_repo_view_worktree(
     config: &Config,
-    view: &RepoViewMetadata,
+    view: &mut RepoViewMetadata,
     name: &str,
     start_point: Option<&str>,
     branch: Option<&str>,
+    detach: bool,
     force: bool,
     reset: bool,
 ) -> Result<WorktreePlan> {
+    let ns = migrate_repo_view_to_git_namespace(view, config.keep_default_branch_updated)?;
+    if view.relationship == "fork" {
+        let _ = mirror_canonical_origin_refs_into_view(view);
+    }
     let start_ref = resolve_repo_view_start_ref(view, start_point)?;
-    let branch_ref = if let Some(branch) = branch {
-        let target = git_dir_output(
-            &view.canonical_path,
-            ["rev-parse", &start_ref],
-            "resolving worktree branch start point",
-        )?;
-        let branch_ref = format!("refs/heads/{branch}");
-        git_dir_update_ref(&view.canonical_path, &branch_ref, target.trim())?;
-        Some(branch_ref)
-    } else if start_point.is_none() {
-        Some(format!(
-            "{}/heads/{}",
-            view.refs_prefix, view.default_branch
-        ))
-    } else if start_ref.starts_with(&format!("{}/heads/", view.refs_prefix)) {
-        Some(start_ref.clone())
-    } else {
+    let target_oid = git_dir_output(
+        &view.canonical_path,
+        ["rev-parse", &start_ref],
+        "resolving worktree branch start point",
+    )?
+    .trim()
+    .to_string();
+    let use_local_ns = git_supports_local_namespace_config();
+
+    let logical_branch = if detach {
         None
+    } else if let Some(branch) = branch {
+        if use_local_ns {
+            let namespaced_branch_ref = format!("{}/heads/{branch}", view.refs_prefix);
+            git_dir_update_ref(&view.canonical_path, &namespaced_branch_ref, &target_oid)?;
+        } else {
+            let branch_ref = format!("refs/heads/{branch}");
+            git_dir_update_ref(&view.canonical_path, &branch_ref, &target_oid)?;
+        }
+        Some(branch.to_string())
+    } else if start_point.is_none() {
+        let default_ref = format!("{}/heads/{}", view.refs_prefix, view.default_branch);
+        if !git_dir_ref_exists(&view.canonical_path, &default_ref)? {
+            git_dir_update_ref(&view.canonical_path, &default_ref, &target_oid)?;
+        }
+        Some(view.default_branch.clone())
+    } else {
+        start_ref
+            .strip_prefix(&format!("{}/heads/", view.refs_prefix))
+            .map(str::to_string)
     };
-    let checkout_ref = branch_ref.clone().unwrap_or_else(|| start_ref.clone());
+
     let worktree_path = locator_path(&config.dev_worktree_root, &view.locator).join(name);
     fs::create_dir_all(
         worktree_path
@@ -8566,7 +9646,7 @@ fn create_repo_view_worktree(
     }
     git_args.push("--detach".to_string());
     git_args.push(worktree_path.display().to_string());
-    git_args.push(checkout_ref.clone());
+    git_args.push(target_oid.clone());
     let mut command = git_dir_command(&view.canonical_path);
     command.args(&git_args);
     let status = command
@@ -8576,13 +9656,33 @@ fn create_repo_view_worktree(
         bail!("git worktree add failed with status {status}");
     }
     configure_worktree_config(&view.canonical_path, config.worktree_use_relative_paths)?;
-    if let Some(branch_ref) = branch_ref {
-        set_worktree_head(&worktree_path, &branch_ref)?;
-        configure_repo_view_worktree_remote(view, &worktree_path, &branch_ref)?;
+    run_git_in(
+        &worktree_path,
+        ["config", "--worktree", "core.namespace", ns.as_str()],
+    )?;
+    if let Some(ref branch_name) = logical_branch {
+        let head_ref = if use_local_ns || branch.is_some() {
+            format!("refs/heads/{branch_name}")
+        } else {
+            format!("{}/heads/{branch_name}", view.refs_prefix)
+        };
+        set_worktree_head(&worktree_path, &head_ref)?;
+        let effective_update = view
+            .keep_default_branch_updated
+            .unwrap_or(config.keep_default_branch_updated);
+        let canonical_default = canonical_default_branch_local(&view.canonical_path);
+        configure_repo_view_worktree_remote_for_branch(
+            view,
+            &worktree_path,
+            branch_name,
+            use_local_ns,
+            effective_update,
+            canonical_default.as_deref(),
+        )?;
     }
     apply_worktree_identity(&config.identities, &view.locator, &worktree_path)?;
     if reset {
-        run_git_in(&worktree_path, ["reset", "--hard", checkout_ref.as_str()])?;
+        run_git_in(&worktree_path, ["reset", "--hard", target_oid.as_str()])?;
     }
     Ok(WorktreePlan {
         canonical_locator: view.locator.clone(),
@@ -8592,15 +9692,14 @@ fn create_repo_view_worktree(
     })
 }
 
-fn configure_repo_view_worktree_remote(
+fn configure_repo_view_worktree_remote_for_branch(
     view: &RepoViewMetadata,
     worktree_path: &Path,
-    branch_ref: &str,
+    branch: &str,
+    use_local_ns: bool,
+    keep_default_branch_updated: bool,
+    canonical_default: Option<&str>,
 ) -> Result<()> {
-    let branch = branch_ref
-        .strip_prefix("refs/heads/")
-        .or_else(|| branch_ref.strip_prefix(&format!("{}/heads/", view.refs_prefix)))
-        .ok_or_else(|| anyhow!("branch ref `{branch_ref}` is outside a branch namespace"))?;
     // Use a distinct remote name. Reusing `origin` would combine the
     // canonical repository's URL with the worktree-local URL because remote
     // URLs are multi-valued, causing one `git push` to update both repos.
@@ -8613,14 +9712,65 @@ fn configure_repo_view_worktree_remote(
         [
             "config",
             "--worktree",
-            "remote.fork.push",
-            &format!("HEAD:refs/heads/{branch}"),
+            "remote.fork.fetch",
+            "+refs/heads/*:refs/remotes/fork/*",
         ],
     )?;
     run_git_in(
         worktree_path,
         ["config", "--worktree", "remote.pushDefault", "fork"],
-    )
+    )?;
+    if use_local_ns {
+        let _ = git_command(worktree_path)
+            .args(["config", "--worktree", "--unset-all", "remote.fork.push"])
+            .status();
+        let branch_remote_key = format!("branch.{branch}.remote");
+        let branch_merge_key = format!("branch.{branch}.merge");
+        if view.relationship == "fork"
+            && branch == view.default_branch
+            && keep_default_branch_updated
+        {
+            let upstream_branch = canonical_default.unwrap_or(branch);
+            run_git_in(
+                worktree_path,
+                ["config", "--worktree", &branch_remote_key, "origin"],
+            )?;
+            run_git_in(
+                worktree_path,
+                [
+                    "config",
+                    "--worktree",
+                    &branch_merge_key,
+                    &format!("refs/heads/{upstream_branch}"),
+                ],
+            )?;
+        } else {
+            run_git_in(
+                worktree_path,
+                ["config", "--worktree", &branch_remote_key, "fork"],
+            )?;
+            run_git_in(
+                worktree_path,
+                [
+                    "config",
+                    "--worktree",
+                    &branch_merge_key,
+                    &format!("refs/heads/{branch}"),
+                ],
+            )?;
+        }
+    } else {
+        run_git_in(
+            worktree_path,
+            [
+                "config",
+                "--worktree",
+                "remote.fork.push",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn configure_worktree_config(canonical_path: &Path, relative_paths: bool) -> Result<()> {
@@ -9189,6 +10339,7 @@ fn restructure_related(
             };
             if worktree.path.starts_with(&subject_worktree_root)
                 || !refname.starts_with("refs/heads/")
+                || worktree_configured_namespace(&worktree.path).is_some()
             {
                 continue;
             }
@@ -9335,9 +10486,35 @@ fn restructure_related(
         )?;
         let metadata = read_repo_view_metadata(&subject.path)?
             .ok_or_else(|| anyhow!("{subject_key} view metadata is missing"))?;
+        let use_local_ns = git_supports_local_namespace_config();
+        let ns = git_namespace_for_refs_prefix(&metadata.refs_prefix);
+        let canonical_default = canonical_default_branch_local(&metadata.canonical_path);
+        let effective_update = metadata
+            .keep_default_branch_updated
+            .unwrap_or(config.keep_default_branch_updated);
         for (path, head) in &own_worktrees {
+            if let Some(ref ns) = ns {
+                let _ = run_git_in(
+                    path,
+                    ["config", "--worktree", "core.namespace", ns.as_str()],
+                );
+            }
             if let Some(head) = head {
-                configure_repo_view_worktree_remote(&metadata, path, head)?;
+                let branch = head
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| head.strip_prefix(&format!("{}/heads/", metadata.refs_prefix)))
+                    .unwrap_or(head.as_str());
+                if use_local_ns && ns.is_some() {
+                    let _ = set_worktree_head(path, &format!("refs/heads/{branch}"));
+                }
+                configure_repo_view_worktree_remote_for_branch(
+                    &metadata,
+                    path,
+                    branch,
+                    use_local_ns && ns.is_some(),
+                    effective_update,
+                    canonical_default.as_deref(),
+                )?;
             }
             apply_worktree_identity(&config.identities, &subject.locator, path)?;
         }
@@ -9549,6 +10726,7 @@ fn detach_related_view(
         .collect::<Vec<_>>();
     let own_root = locator_path(&config.dev_worktree_root, subject_locator);
     let own_heads = format!("{}/heads/", view.refs_prefix);
+    let own_ns = git_namespace_for_refs_prefix(&view.refs_prefix);
     let within = |refname: &str, prefix: &str| refname.starts_with(&format!("{prefix}/"));
 
     // Plan the worktrees before changing anything.
@@ -9556,10 +10734,12 @@ fn detach_related_view(
     let mut plain_branches = Vec::new();
     for worktree in linked_worktrees(&storage)? {
         let branch = worktree.branch().map(str::to_string);
+        let wt_ns = worktree_configured_namespace(&worktree.path);
         let own = worktree.path.starts_with(&own_root)
             || branch
                 .as_deref()
-                .is_some_and(|refname| within(refname, &view.refs_prefix));
+                .is_some_and(|refname| within(refname, &view.refs_prefix))
+            || (own_ns.is_some() && wt_ns == own_ns);
         let carried_worktree = carried_roots
             .iter()
             .any(|root| worktree.path.starts_with(root))
@@ -9578,23 +10758,33 @@ fn detach_related_view(
                 refname.trim_start_matches(&own_heads)
             )),
             Some(refname) if refname.starts_with("refs/heads/") => {
-                // A view worktree made with --branch sits on a plain branch
-                // of the canonical repository; that branch comes along.
-                let namespaced =
-                    format!("{own_heads}{}", refname.trim_start_matches("refs/heads/"));
-                if !git_dir_ref_exists(&storage, &namespaced)? {
-                    if !plain_branches.iter().any(|plain| plain == refname) {
-                        plain_branches.push(refname.to_string());
+                if wt_ns.is_some() {
+                    Some(refname.to_string())
+                } else {
+                    // A view worktree made with --branch sits on a plain branch
+                    // of the canonical repository; that branch comes along.
+                    let namespaced =
+                        format!("{own_heads}{}", refname.trim_start_matches("refs/heads/"));
+                    if !git_dir_ref_exists(&storage, &namespaced)? {
+                        if !plain_branches.iter().any(|plain| plain == refname) {
+                            plain_branches.push(refname.to_string());
+                        }
+                    } else if git_dir_output(
+                        &storage,
+                        ["rev-parse", &namespaced],
+                        "resolving branch",
+                    )? != git_dir_output(
+                        &storage,
+                        ["rev-parse", refname],
+                        "resolving branch",
+                    )? {
+                        bail!(
+                            "worktree {} is on {refname}, which differs from {subject_key}'s own branch of that name; rename one first",
+                            worktree.path.display()
+                        );
                     }
-                } else if git_dir_output(&storage, ["rev-parse", &namespaced], "resolving branch")?
-                    != git_dir_output(&storage, ["rev-parse", refname], "resolving branch")?
-                {
-                    bail!(
-                        "worktree {} is on {refname}, which differs from {subject_key}'s own branch of that name; rename one first",
-                        worktree.path.display()
-                    );
+                    Some(refname.to_string())
                 }
-                Some(refname.to_string())
             }
             other => other.map(str::to_string),
         };
@@ -9602,10 +10792,11 @@ fn detach_related_view(
     }
 
     // Rebuild the repository beside the view and verify it before swapping.
+    let remote_ns = repo_view_remote_name(&view);
     let mut refspecs = vec![
         format!("+{}/heads/*:refs/heads/*", view.refs_prefix),
         format!(
-            "+{}/remotes/origin/*:refs/remotes/origin/*",
+            "+{}/remotes/{remote_ns}/*:refs/remotes/origin/*",
             view.refs_prefix
         ),
         format!("+{}/tags/*:refs/tags/*", view.refs_prefix),
@@ -9620,13 +10811,14 @@ fn detach_related_view(
             .iter()
             .map(|refname| format!("+{refname}:{refname}")),
     );
+    let expected_remote_prefix = format!("remotes/{remote_ns}/");
     let mut expected = refs_under(&storage, &view.refs_prefix)?
         .into_iter()
         .filter_map(|(refname, target)| {
             let rest = refname.strip_prefix(&format!("{}/", view.refs_prefix))?;
             let mapped = if let Some(branch) = rest.strip_prefix("heads/") {
                 format!("refs/heads/{branch}")
-            } else if let Some(remote) = rest.strip_prefix("remotes/origin/") {
+            } else if let Some(remote) = rest.strip_prefix(&expected_remote_prefix) {
                 format!("refs/remotes/origin/{remote}")
             } else if let Some(tag) = rest.strip_prefix("tags/") {
                 format!("refs/tags/{tag}")
@@ -9659,6 +10851,14 @@ fn detach_related_view(
             let _ = run_git_in(
                 &worktree.path,
                 ["config", "--worktree", "--remove-section", "remote.fork"],
+            );
+            let _ = run_git_in(
+                &worktree.path,
+                ["config", "--worktree", "--unset-all", "core.namespace"],
+            );
+            let _ = run_git_in(
+                &worktree.path,
+                ["config", "--worktree", "--unset-all", "remote.pushDefault"],
             );
             apply_worktree_identity(&config.identities, subject_locator, &worktree.path)?;
         }
@@ -9894,8 +11094,8 @@ fn delete_refs(git_dir: &Path, refnames: &[String]) -> Result<()> {
     if refnames.is_empty() {
         return Ok(());
     }
-    let mut child = git_command(git_dir)
-        .args(["update-ref", "--stdin"])
+    let mut child = git_dir_command(git_dir)
+        .args(["update-ref", "--no-deref", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("deleting refs in {}", git_dir.display()))?;
@@ -10330,24 +11530,34 @@ fn rehome_stored_views(
     from: &ManagedRepoRecord,
     to: &ManagedRepoRecord,
 ) -> Result<Vec<Locator>> {
-    let stored = git_output(
+    let stored_legacy = git_output(
         &from.path,
         ["for-each-ref", "--count=1", "refs/repo-manager/"],
         "listing stored namespaces",
     )?;
-    if !stored.trim().is_empty() {
-        let status = git_dir_command(&to.path)
+    let stored_namespaces = git_output(
+        &from.path,
+        ["for-each-ref", "--count=1", "refs/namespaces/"],
+        "listing stored git namespaces",
+    )?;
+    if !stored_legacy.trim().is_empty() || !stored_namespaces.trim().is_empty() {
+        let mut command = git_dir_command(&to.path);
+        command
             .args(["fetch", "--no-tags", "--update-head-ok"])
-            .arg(&from.path)
-            .arg("+refs/repo-manager/*:refs/repo-manager/*")
-            .status()
-            .with_context(|| {
-                format!(
-                    "fetching stored namespaces from {} into {}",
-                    from.path.display(),
-                    to.path.display()
-                )
-            })?;
+            .arg(&from.path);
+        if !stored_legacy.trim().is_empty() {
+            command.arg("+refs/repo-manager/*:refs/repo-manager/*");
+        }
+        if !stored_namespaces.trim().is_empty() {
+            command.arg("+refs/namespaces/*:refs/namespaces/*");
+        }
+        let status = command.status().with_context(|| {
+            format!(
+                "fetching stored namespaces from {} into {}",
+                from.path.display(),
+                to.path.display()
+            )
+        })?;
         if !status.success() {
             bail!("git fetch of stored namespaces failed with status {status}");
         }
@@ -10532,8 +11742,9 @@ fn materialize_view_in_storage(
         identity_ssh_command(identities, dependent_locator)?.as_deref(),
     )?;
     let local_branch = format!("{}/heads/{}", view.refs_prefix, view.default_branch);
+    let remote_ns = repo_view_remote_name(&view);
     let remote_branch = format!(
-        "{}/remotes/origin/{}",
+        "{}/remotes/{remote_ns}/{}",
         view.refs_prefix, view.default_branch
     );
 
@@ -10570,8 +11781,14 @@ fn fetch_existing_dependent_into_namespace(
     dependent_locator: &Locator,
 ) -> Result<()> {
     let refs_prefix = repo_view_refs_prefix(relationship, dependent_locator);
+    let remote_ns = if relationship == "fork" {
+        "fork"
+    } else {
+        "origin"
+    };
     let heads_refspec = format!("+refs/heads/*:{refs_prefix}/heads/*");
-    let remote_heads_refspec = format!("+refs/remotes/origin/*:{refs_prefix}/remotes/origin/*");
+    let remote_heads_refspec =
+        format!("+refs/remotes/origin/*:{refs_prefix}/remotes/{remote_ns}/*");
     let tags_refspec = format!("+refs/tags/*:{refs_prefix}/tags/*");
     // A relinked worktree may already have one of these refs as HEAD.
     let status = git_dir_command(controlling_path)
@@ -10867,7 +12084,7 @@ fn background_fetch_once(config: &DaemonConfig, minimum_interval_seconds: u64) -
             )?;
             continue;
         }
-        match background_fetch_repo(&candidate.path) {
+        match background_fetch_repo(config, &store, &candidate.path) {
             Ok(changed) => {
                 store.record_background_fetch(
                     candidate.repo_id,
@@ -10901,10 +12118,37 @@ fn background_fetch_once(config: &DaemonConfig, minimum_interval_seconds: u64) -
     Ok(fetched)
 }
 
-fn background_fetch_repo(path: &Path) -> Result<bool> {
+fn background_fetch_repo(config: &DaemonConfig, store: &Store, path: &Path) -> Result<bool> {
+    if let Some(mut view) = read_repo_view_metadata(path)? {
+        let _ = migrate_repo_view_to_git_namespace(&mut view, config.keep_default_branch_updated)?;
+        let before = git_ref_fingerprint_under(&view.canonical_path, &view.refs_prefix)?;
+        let ssh_command = identity_ssh_command(&config.identities, &view.locator)?;
+        fetch_repo_view_with_timeout(
+            &view,
+            "origin",
+            ssh_command.as_deref(),
+            Some(BACKGROUND_FETCH_TIMEOUT),
+        )?;
+        let synced = if view.relationship == "fork" {
+            sync_fork_default_branch(
+                &mut view,
+                config.keep_default_branch_updated,
+                config.keep_default_branches_aligned,
+                ssh_command.as_deref(),
+                Some(BACKGROUND_FETCH_TIMEOUT),
+            )?
+        } else {
+            false
+        };
+        ensure_repo_view_default_branch(&view)?;
+        let after = git_ref_fingerprint_under(&view.canonical_path, &view.refs_prefix)?;
+        return Ok(synced || before != after);
+    }
+
     let before = git_ref_fingerprint(path)?;
     if is_bare_repository(path)? {
         background_fetch_bare_repo(path)?;
+        let _ = refresh_canonical_origin_head(path, Some(BACKGROUND_FETCH_TIMEOUT));
     } else {
         run_git_in_with_timeout(
             path,
@@ -10913,7 +12157,61 @@ fn background_fetch_repo(path: &Path) -> Result<bool> {
         )?;
     }
     let after = git_ref_fingerprint(path)?;
+    sync_dependent_fork_views(config, store, path)?;
     Ok(before != after)
+}
+
+fn sync_dependent_fork_views(
+    config: &DaemonConfig,
+    store: &Store,
+    canonical_path: &Path,
+) -> Result<()> {
+    let canonical_cmp = comparable_path(canonical_path);
+    for relationship in store.shared_git_dir_relationships()? {
+        if relationship.relationship != "fork" {
+            continue;
+        }
+        let Ok(Some(mut view)) = read_repo_view_metadata(&relationship.dependent_path) else {
+            continue;
+        };
+        if comparable_path(&view.canonical_path) != canonical_cmp {
+            continue;
+        }
+        if let Err(error) =
+            migrate_repo_view_to_git_namespace(&mut view, config.keep_default_branch_updated)
+        {
+            warn!(
+                "could not migrate fork view {} to git namespace: {error:#}",
+                view.locator.key()
+            );
+            continue;
+        }
+        let ssh_command = identity_ssh_command(&config.identities, &view.locator)
+            .ok()
+            .flatten();
+        if let Err(error) = sync_fork_default_branch(
+            &mut view,
+            config.keep_default_branch_updated,
+            config.keep_default_branches_aligned,
+            ssh_command.as_deref(),
+            Some(BACKGROUND_FETCH_TIMEOUT),
+        ) {
+            warn!(
+                "could not sync fork view {} from canonical {}: {error:#}",
+                view.locator.key(),
+                canonical_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn git_ref_fingerprint_under(git_dir: &Path, prefix: &str) -> Result<String> {
+    git_dir_output(
+        git_dir,
+        ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+        "reading view refs",
+    )
 }
 
 fn background_fetch_bare_repo(path: &Path) -> Result<()> {
@@ -12106,6 +13404,7 @@ fn git_command(cwd: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_PREFIX")
+        .env_remove("GIT_NAMESPACE")
         .arg("-C")
         .arg(cwd);
     command
@@ -12118,6 +13417,7 @@ fn git_dir_command(git_dir: &Path) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_PREFIX")
+        .env("GIT_NAMESPACE", "")
         .arg("--git-dir")
         .arg(git_dir);
     command
@@ -14743,7 +16043,7 @@ mod tests {
         assert!(
             git_dir_ref_exists(
                 &view.canonical_path,
-                &format!("{}/remotes/origin/main", view.refs_prefix)
+                &format!("{}/remotes/fork/main", view.refs_prefix)
             )
             .unwrap()
         );
@@ -14818,9 +16118,9 @@ mod tests {
         )
         .unwrap();
         let fork_path = locator_path(&config.clone_root, &fork_locator);
-        let view = read_repo_view_metadata(&fork_path).unwrap().unwrap();
+        let mut view = read_repo_view_metadata(&fork_path).unwrap().unwrap();
         let fork_worktree =
-            create_repo_view_worktree(&config, &view, "dev", None, None, false, false)
+            create_repo_view_worktree(&config, &mut view, "dev", None, None, false, false, false)
                 .unwrap()
                 .worktree_path;
         let nested = fork_worktree.join("nested");
@@ -14939,7 +16239,7 @@ mod tests {
             &canonical_path,
             [
                 "rev-parse",
-                &format!("{}/remotes/origin/main", view.refs_prefix),
+                &format!("{}/remotes/fork/main", view.refs_prefix),
             ],
             "reading fetched fork ref",
         )
@@ -14994,9 +16294,14 @@ mod tests {
         } else {
             worktree_path.join(git_dir)
         };
+        let expected_head = if git_supports_local_namespace_config() {
+            "ref: refs/heads/topic\n".to_string()
+        } else {
+            format!("ref: {topic_ref}\n")
+        };
         assert_eq!(
             fs::read_to_string(git_dir.join("HEAD")).unwrap(),
-            format!("ref: {topic_ref}\n")
+            expected_head
         );
         assert_eq!(
             git_remote_url(&worktree_path, "fork").unwrap(),
@@ -15380,7 +16685,7 @@ mod tests {
         .unwrap();
         let topic_commit = git_output(&fork_path, ["rev-parse", "HEAD"], "reading topic").unwrap();
 
-        let view = manage_dependent_checkout(
+        let mut view = manage_dependent_checkout(
             &config,
             &store,
             &fork_locator,
@@ -15390,9 +16695,17 @@ mod tests {
             ManageRelationship::Fork,
         )
         .unwrap();
-        let worktree =
-            create_repo_view_worktree(&config, &view, "topic", Some("topic"), None, false, false)
-                .unwrap();
+        let worktree = create_repo_view_worktree(
+            &config,
+            &mut view,
+            "topic",
+            Some("topic"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
 
         // The canonical repository was cloned bare; the fork path is a view,
         // not a checkout; nothing under the clone root has a working tree.
@@ -15535,6 +16848,8 @@ mod tests {
             forges: HashMap::new(),
             identities: BTreeMap::new(),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
         };
 
         let report = reconcile_repos(&config, &store).unwrap();
@@ -15594,6 +16909,8 @@ mod tests {
             forges: HashMap::new(),
             identities: BTreeMap::new(),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
         };
 
         let report = reconcile_repos(&config, &store).unwrap();
@@ -16173,6 +17490,8 @@ mod tests {
             clone_start_ttl_minutes: Some(45),
             rpc_rate_limit_per_second: Some(7),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
             create_default_visibility: Some(RepoVisibility::Public),
             forges: Some(HashMap::from([(
                 "git.example.test".to_string(),
@@ -16243,6 +17562,8 @@ mod tests {
             clone_start_ttl_minutes: None,
             rpc_rate_limit_per_second: None,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
         })
         .unwrap();
         assert_eq!(
@@ -16691,6 +18012,8 @@ mod tests {
             clone_start_ttl_minutes: None,
             rpc_rate_limit_per_second: None,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
         })
         .unwrap_err();
 
@@ -16713,6 +18036,8 @@ mod tests {
             clone_start_ttl_minutes: None,
             rpc_rate_limit_per_second: None,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
         })
         .unwrap();
 
@@ -16738,6 +18063,8 @@ mod tests {
             forges: HashMap::new(),
             identities: BTreeMap::new(),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
         };
         let explicit_file = dir.path().join("custom/repo-config.json");
 
@@ -16802,6 +18129,8 @@ mod tests {
             clone_start_ttl_minutes: Some(60),
             rpc_rate_limit_per_second: Some(1),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
             create_default_visibility: None,
             forges: None,
             identities: None,
@@ -16821,6 +18150,8 @@ mod tests {
             clone_start_ttl_minutes: Some(10),
             rpc_rate_limit_per_second: Some(9),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: None,
+            keep_default_branches_aligned: None,
             create_default_visibility: None,
             forges: None,
             identities: None,
@@ -16990,6 +18321,9 @@ mod tests {
             clone_start_ttl_minutes: 60,
             rpc_rate_limit_per_second: 0,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
+            identities: BTreeMap::new(),
         };
         let daemon_state = DaemonState::new(0, 60);
         let locator = Locator::parse("example.com/current").unwrap();
@@ -17088,6 +18422,9 @@ mod tests {
             clone_start_ttl_minutes: 60,
             rpc_rate_limit_per_second: 0,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
+            identities: BTreeMap::new(),
         };
         let daemon_state = DaemonState::new(0, 60);
         handle_rpc_event(
@@ -18046,6 +19383,8 @@ mod tests {
             forges: HashMap::new(),
             identities: BTreeMap::new(),
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
         }
     }
 
@@ -18056,6 +19395,9 @@ mod tests {
             clone_start_ttl_minutes: 60,
             rpc_rate_limit_per_second: 0,
             background_fetch_minimum_interval_seconds: None,
+            keep_default_branch_updated: DEFAULT_KEEP_DEFAULT_BRANCH_UPDATED,
+            keep_default_branches_aligned: DEFAULT_KEEP_DEFAULT_BRANCHES_ALIGNED,
+            identities: BTreeMap::new(),
         }
     }
 
@@ -18321,7 +19663,12 @@ mod tests {
 
         // A's worktree followed its branch into C and is still clean.
         let head = git_output(&topic, ["symbolic-ref", "HEAD"], "reading HEAD").unwrap();
-        assert_eq!(head.trim(), format!("{a_prefix}/heads/topic"));
+        let expected_head = if git_supports_local_namespace_config() {
+            "refs/heads/topic".to_string()
+        } else {
+            format!("{a_prefix}/heads/topic")
+        };
+        assert_eq!(head.trim(), expected_head);
         let common = git_output(&topic, ["rev-parse", "--git-common-dir"], "common dir").unwrap();
         assert_eq!(
             canonical_path_of(&topic.join(common.trim())),
@@ -18546,7 +19893,12 @@ mod tests {
         let a_prefix = repo_view_refs_prefix("predecessor", &a_locator);
         assert!(!refs_under(&b_path, &a_prefix).unwrap().is_empty());
         assert_eq!(common_dir_of(&topic), canonical_path_of(&b_path));
-        assert_eq!(head_of(&topic), format!("{a_prefix}/heads/topic"));
+        let expected_head = if git_supports_local_namespace_config() {
+            "refs/heads/topic".to_string()
+        } else {
+            format!("{a_prefix}/heads/topic")
+        };
+        assert_eq!(head_of(&topic), expected_head);
         // C keeps nothing of A or B.
         assert!(refs_under(&c_path, &a_prefix).unwrap().is_empty());
         let b_prefix = repo_view_refs_prefix("predecessor", &b_locator);
@@ -19967,7 +21319,10 @@ mod tests {
         assert_eq!(view.relationship, "mirror");
         assert_eq!(view.locator, mirror_locator);
         assert_eq!(view.canonical_locator, controlling_locator);
-        assert!(view.refs_prefix.starts_with("refs/repo-manager/mirrors/"));
+        assert!(
+            view.refs_prefix
+                .starts_with("refs/namespaces/repo-manager-mirrors-")
+        );
         assert_eq!(
             store
                 .conn
@@ -20001,6 +21356,412 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             Locator::parse("github.com/new-owner/new-name").unwrap()
+        );
+    }
+
+    #[test]
+    fn background_fetch_updates_fork_default_branch_and_respects_policy_and_dirtiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let daemon_config = test_daemon_config(dir.path());
+        let store = Store::open(&config.state).unwrap();
+        let canonical_seed = dir.path().join("canonical-seed");
+        let fork_seed = dir.path().join("fork-seed");
+        fs::create_dir_all(&canonical_seed).unwrap();
+        run_git_in(&canonical_seed, ["init"]).unwrap();
+        run_git_in(&canonical_seed, ["checkout", "-b", "master"]).unwrap();
+        fs::write(canonical_seed.join("README.md"), "v1\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v1",
+            ],
+        )
+        .unwrap();
+        clone_local_repo(&canonical_seed, &fork_seed);
+
+        let canonical_url = file_url_for_path(&canonical_seed);
+        let fork_url = file_url_for_path(&fork_seed);
+        let canonical_locator = Locator::parse(&canonical_url).unwrap();
+        let fork_locator = Locator::parse(&fork_url).unwrap();
+        clone_repo(&config, &store, &Output { json: true }, &canonical_url).unwrap();
+        fork_repo(
+            &config,
+            &store,
+            &Output { json: true },
+            &fork_url,
+            &canonical_url,
+        )
+        .unwrap();
+        let fork_path = locator_path(&config.clone_root, &fork_locator);
+        let canonical_path = locator_path(&config.clone_root, &canonical_locator);
+
+        add_worktree(
+            &config,
+            &store,
+            &Output { json: true },
+            Some(&fork_path),
+            WorktreeAddArgs {
+                repo_or_name: "master".to_string(),
+                name_or_start_point: None,
+                start_point: None,
+                branch: None,
+                detach: false,
+                force: false,
+                reset: false,
+            },
+        )
+        .unwrap();
+        let fork_wt = locator_path(&config.dev_worktree_root, &fork_locator).join("master");
+
+        // Advance canonical upstream while fork remote stays behind.
+        fs::write(canonical_seed.join("README.md"), "v2\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v2",
+            ],
+        )
+        .unwrap();
+        let v2 = git_output(&canonical_seed, ["rev-parse", "HEAD"], "v2")
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Background fetch of canonical syncs the clean fork default worktree.
+        background_fetch_repo(&daemon_config, &store, &canonical_path).unwrap();
+        let view = read_repo_view_metadata(&fork_path).unwrap().unwrap();
+        assert_eq!(
+            git_dir_output(
+                &canonical_path,
+                ["rev-parse", &format!("{}/heads/master", view.refs_prefix)],
+                "fork master ref",
+            )
+            .unwrap()
+            .trim(),
+            v2
+        );
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("README.md")).unwrap(),
+            "v2\n"
+        );
+
+        // Dirty worktree is NOT overwritten when canonical advances again.
+        fs::write(fork_wt.join("README.md"), "local-edit\n").unwrap();
+        fs::write(canonical_seed.join("README.md"), "v3\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v3",
+            ],
+        )
+        .unwrap();
+        let v3 = git_output(&canonical_seed, ["rev-parse", "HEAD"], "v3")
+            .unwrap()
+            .trim()
+            .to_string();
+        background_fetch_repo(&daemon_config, &store, &canonical_path).unwrap();
+        assert_eq!(
+            git_dir_output(
+                &canonical_path,
+                ["rev-parse", &format!("{}/heads/master", view.refs_prefix)],
+                "fork master ref stays v2 while dirty",
+            )
+            .unwrap()
+            .trim(),
+            v2
+        );
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("README.md")).unwrap(),
+            "local-edit\n"
+        );
+
+        // Clean up worktree, disable keep-default-branch-updated per-fork, verify it stays at v2.
+        run_git_in(&fork_wt, ["checkout", "--", "README.md"]).unwrap();
+        repos_set_fork_policy(
+            &config,
+            &store,
+            &Output { json: true },
+            RepoSetForkPolicyArgs {
+                repo_path: fork_path.clone(),
+                keep_default_branch_updated: Some(ForkPolicyValue::False),
+                keep_default_branches_aligned: None,
+            },
+        )
+        .unwrap();
+        background_fetch_repo(&daemon_config, &store, &fork_path).unwrap();
+        assert_eq!(
+            git_dir_output(
+                &canonical_path,
+                ["rev-parse", &format!("{}/heads/master", view.refs_prefix)],
+                "fork master ref respects disabled policy",
+            )
+            .unwrap()
+            .trim(),
+            v2
+        );
+
+        // Re-enable policy -> fast-forwards cleanly to v3.
+        repos_set_fork_policy(
+            &config,
+            &store,
+            &Output { json: true },
+            RepoSetForkPolicyArgs {
+                repo_path: fork_path.clone(),
+                keep_default_branch_updated: Some(ForkPolicyValue::Default),
+                keep_default_branches_aligned: None,
+            },
+        )
+        .unwrap();
+        background_fetch_repo(&daemon_config, &store, &fork_path).unwrap();
+        assert_eq!(
+            git_dir_output(
+                &canonical_path,
+                ["rev-parse", &format!("{}/heads/master", view.refs_prefix)],
+                "fork master ref advances to v3",
+            )
+            .unwrap()
+            .trim(),
+            v3
+        );
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("README.md")).unwrap(),
+            "v3\n"
+        );
+    }
+
+    #[test]
+    fn background_fetch_aligns_fork_default_branch_when_canonical_changes_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let daemon_config = test_daemon_config(dir.path());
+        let store = Store::open(&config.state).unwrap();
+        let canonical_seed = dir.path().join("canonical-seed");
+        let fork_seed = dir.path().join("fork-seed");
+        fs::create_dir_all(&canonical_seed).unwrap();
+        run_git_in(&canonical_seed, ["init"]).unwrap();
+        run_git_in(&canonical_seed, ["checkout", "-b", "master"]).unwrap();
+        fs::write(canonical_seed.join("README.md"), "v1\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v1",
+            ],
+        )
+        .unwrap();
+        clone_local_repo(&canonical_seed, &fork_seed);
+
+        let canonical_url = file_url_for_path(&canonical_seed);
+        let fork_url = file_url_for_path(&fork_seed);
+        let canonical_locator = Locator::parse(&canonical_url).unwrap();
+        let fork_locator = Locator::parse(&fork_url).unwrap();
+        clone_repo(&config, &store, &Output { json: true }, &canonical_url).unwrap();
+        fork_repo(
+            &config,
+            &store,
+            &Output { json: true },
+            &fork_url,
+            &canonical_url,
+        )
+        .unwrap();
+        let fork_path = locator_path(&config.clone_root, &fork_locator);
+        let canonical_path = locator_path(&config.clone_root, &canonical_locator);
+
+        add_worktree(
+            &config,
+            &store,
+            &Output { json: true },
+            Some(&fork_path),
+            WorktreeAddArgs {
+                repo_or_name: "master".to_string(),
+                name_or_start_point: None,
+                start_point: None,
+                branch: None,
+                detach: false,
+                force: false,
+                reset: false,
+            },
+        )
+        .unwrap();
+        let fork_wt = locator_path(&config.dev_worktree_root, &fork_locator).join("master");
+
+        // Canonical renames default branch from master -> main and adds a commit.
+        run_git_in(&canonical_seed, ["branch", "-m", "master", "main"]).unwrap();
+        fs::write(canonical_seed.join("README.md"), "on-main\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "on-main",
+            ],
+        )
+        .unwrap();
+        let main_oid = git_output(&canonical_seed, ["rev-parse", "HEAD"], "main oid")
+            .unwrap()
+            .trim()
+            .to_string();
+
+        background_fetch_repo(&daemon_config, &store, &canonical_path).unwrap();
+
+        let view = read_repo_view_metadata(&fork_path).unwrap().unwrap();
+        assert_eq!(view.default_branch, "main");
+        assert_eq!(
+            git_dir_output(
+                &canonical_path,
+                ["rev-parse", &format!("{}/heads/main", view.refs_prefix)],
+                "aligned fork main ref",
+            )
+            .unwrap()
+            .trim(),
+            main_oid
+        );
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("README.md")).unwrap(),
+            "on-main\n"
+        );
+        if git_supports_local_namespace_config() {
+            assert_eq!(
+                git_output(&fork_wt, ["branch", "--show-current"], "aligned branch")
+                    .unwrap()
+                    .trim(),
+                "main"
+            );
+        }
+    }
+
+    #[test]
+    fn fork_default_worktree_supports_native_git_pull_when_local_namespace_git_available() {
+        if !git_supports_local_namespace_config() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = Store::open(&config.state).unwrap();
+        let canonical_seed = dir.path().join("canonical-seed");
+        let fork_seed = dir.path().join("fork-seed");
+        fs::create_dir_all(&canonical_seed).unwrap();
+        run_git_in(&canonical_seed, ["init"]).unwrap();
+        run_git_in(&canonical_seed, ["checkout", "-b", "master"]).unwrap();
+        fs::write(canonical_seed.join("README.md"), "v1\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v1",
+            ],
+        )
+        .unwrap();
+        clone_local_repo(&canonical_seed, &fork_seed);
+
+        let canonical_url = file_url_for_path(&canonical_seed);
+        let fork_url = file_url_for_path(&fork_seed);
+        let fork_locator = Locator::parse(&fork_url).unwrap();
+        clone_repo(&config, &store, &Output { json: true }, &canonical_url).unwrap();
+        fork_repo(
+            &config,
+            &store,
+            &Output { json: true },
+            &fork_url,
+            &canonical_url,
+        )
+        .unwrap();
+        let fork_path = locator_path(&config.clone_root, &fork_locator);
+
+        add_worktree(
+            &config,
+            &store,
+            &Output { json: true },
+            Some(&fork_path),
+            WorktreeAddArgs {
+                repo_or_name: "master".to_string(),
+                name_or_start_point: None,
+                start_point: None,
+                branch: None,
+                detach: false,
+                force: false,
+                reset: false,
+            },
+        )
+        .unwrap();
+        let fork_wt = locator_path(&config.dev_worktree_root, &fork_locator).join("master");
+        assert_eq!(
+            git_output(&fork_wt, ["branch", "--show-current"], "fork branch")
+                .unwrap()
+                .trim(),
+            "master"
+        );
+
+        // Advance canonical upstream and verify plain `git pull` (`gl`) works natively!
+        fs::write(canonical_seed.join("README.md"), "v2-upstream\n").unwrap();
+        run_git_in(&canonical_seed, ["add", "."]).unwrap();
+        run_git_in(
+            &canonical_seed,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "v2-upstream",
+            ],
+        )
+        .unwrap();
+        let v2 = git_output(&canonical_seed, ["rev-parse", "HEAD"], "v2")
+            .unwrap()
+            .trim()
+            .to_string();
+
+        run_git_in(&fork_wt, ["pull", "--rebase"]).unwrap();
+        assert_eq!(
+            git_output(&fork_wt, ["rev-parse", "HEAD"], "pulled head")
+                .unwrap()
+                .trim(),
+            v2
+        );
+        assert_eq!(
+            fs::read_to_string(fork_wt.join("README.md")).unwrap(),
+            "v2-upstream\n"
         );
     }
 }
