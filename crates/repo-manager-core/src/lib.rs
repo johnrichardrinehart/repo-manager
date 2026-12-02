@@ -9775,8 +9775,14 @@ fn configure_repo_view_worktree_remote_for_branch(
 
 fn configure_worktree_config(canonical_path: &Path, relative_paths: bool) -> Result<()> {
     let bare = is_bare_repository(canonical_path)?;
-    let common_config = canonical_path.join("config");
-    let main_worktree_config = canonical_path.join("config.worktree");
+    let common_dir_raw = git_output(
+        canonical_path,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        "resolving Git common directory",
+    )?;
+    let common_dir = PathBuf::from(common_dir_raw.trim());
+    let common_config = common_dir.join("config");
+    let main_worktree_config = common_dir.join("config.worktree");
     if bare {
         set_git_config_value(&main_worktree_config, "core.bare", "true")?;
         unset_git_config_value(&main_worktree_config, "core.worktree")?;
@@ -21763,5 +21769,52 @@ mod tests {
             fs::read_to_string(fork_wt.join("README.md")).unwrap(),
             "v2-upstream\n"
         );
+    }
+
+    #[test]
+    fn configure_worktree_config_uses_git_common_dir_for_dot_git_bare_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("legacy-repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git_in(&repo, ["init"]).unwrap();
+        run_git_in(&repo, ["checkout", "-b", "main"]).unwrap();
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git_in(&repo, ["add", "."]).unwrap();
+        run_git_in(
+            &repo,
+            [
+                "-c",
+                "user.name=repo-manager",
+                "-c",
+                "user.email=repo-manager@example.com",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        )
+        .unwrap();
+        run_git_in(&repo, ["config", "core.bare", "true"]).unwrap();
+        let wt = dir.path().join("wt-main");
+        run_git_in(
+            &repo,
+            [
+                "worktree",
+                "add",
+                wt.to_str().unwrap(),
+                "-b",
+                "topic",
+                "main",
+            ],
+        )
+        .unwrap();
+
+        configure_worktree_config(&repo, true).unwrap();
+
+        assert!(!repo.join("config.worktree").exists());
+        assert!(repo.join(".git/config.worktree").exists());
+        let shared = fs::read_to_string(repo.join(".git/config")).unwrap();
+        assert!(!shared.contains("bare = true"));
+        let status = git_output(&wt, ["status", "--porcelain"], "worktree status").unwrap();
+        assert!(status.trim().is_empty());
     }
 }
